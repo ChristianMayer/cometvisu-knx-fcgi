@@ -17,8 +17,6 @@
 
 #include <poll.h>
 
-#include <cerrno>
-
 namespace cvknx {
 
 bool is_fcgi_client_gone(int fd) {
@@ -26,7 +24,7 @@ bool is_fcgi_client_gone(int fd) {
     return false;
   }
 
-  struct pollfd pfd{};
+  struct pollfd pfd {};
   pfd.fd = fd;
   pfd.events = 0;
 #ifdef POLLRDHUP
@@ -34,13 +32,10 @@ bool is_fcgi_client_gone(int fd) {
   pfd.events |= POLLRDHUP;
 #endif
 
-  const int rc = ::poll(&pfd, 1, 0);
-  if (rc < 0) {
-    // EINTR: state unknown, not an abort.  Any other error means the fd is
-    // unusable, which is equivalent to the client being gone.
-    return errno != EINTR;
-  }
-  if (rc == 0) {
+  // 0 means "still connected and nothing to report".  A negative result
+  // (EINTR or a poll error) leaves the state unknown; treat it like 0 so the
+  // caller re-checks later instead of aborting a healthy long-poll.
+  if (::poll(&pfd, 1, 0) <= 0) {
     return false;
   }
 

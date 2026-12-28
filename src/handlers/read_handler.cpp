@@ -307,10 +307,6 @@ ReadResult ReadHandler::handle(std::string_view query_string,
     }
 
     const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      break;
-    }
-
     const int remaining_ms = static_cast<int>(
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
     if (remaining_ms <= 0) {
