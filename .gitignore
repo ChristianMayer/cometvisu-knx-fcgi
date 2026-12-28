@@ -1,6 +1,6 @@
 # Build
 build/
-build-rel/
+build-*/
 cmake-build-*/
 
 # IDE
@@ -26,3 +26,4 @@ CTestTestfile.cmake
 .DS_Store
 *.log
 .cache
+**/__pycache__/
