@@ -62,6 +62,7 @@ struct KnxdClient::Impl {
   int fd = -1;                                              // Unix socket to knxd
   bool group_socket_open = false;                           // OPEN_GROUPCON succeeded
   int handshake_timeout_ms = 5000;                          // OPEN_GROUPCON reply deadline
+  int io_timeout_ms = 5000;                                 // connect/write deadline
   std::string socket_path_;                                 // stored for reconnect
   bool write_only_ = false;                                 // stored for reconnect
   std::vector<uint8_t> read_buffer_;                        // buffered partial reads (non-blocking)
@@ -78,7 +79,7 @@ namespace {
 /// Write all bytes to a socket, handling EAGAIN in non-blocking mode.
 /// Retries with poll(POLLOUT) when the kernel send buffer is full.
 /// Returns true if all bytes were written.
-bool write_all(int fd, const uint8_t* data, size_t len) {
+bool write_all(int fd, const uint8_t* data, size_t len, int timeout_ms = 5000) {
   size_t offset = 0;
   while (offset < len) {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
@@ -88,10 +89,10 @@ bool write_all(int fd, const uint8_t* data, size_t len) {
         continue;
       }
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        struct pollfd pfd{};
+        struct pollfd pfd {};
         pfd.fd = fd;
         pfd.events = POLLOUT;
-        if (::poll(&pfd, 1, 5000) <= 0) {
+        if (::poll(&pfd, 1, timeout_ms) <= 0) {
           return false;
         }
         continue;
@@ -189,7 +190,7 @@ std::optional<std::vector<uint8_t>> read_message_deadline(int fd, std::vector<ui
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
     const int poll_ms = static_cast<int>(std::max<int64_t>(1, remaining_ms));
 
-    struct pollfd pfd{};
+    struct pollfd pfd {};
     pfd.fd = fd;
     pfd.events = POLLIN;
     const int ready = ::poll(&pfd, 1, poll_ms);
@@ -240,7 +241,7 @@ bool KnxdClient::connect(std::string_view socket_path) {
     return false;
   }
 
-  struct sockaddr_un addr{};
+  struct sockaddr_un addr {};
   std::memset(&addr, 0, sizeof(addr));
   addr.sun_family = AF_UNIX;
   if (socket_path.size() >= sizeof(addr.sun_path)) {
@@ -267,10 +268,10 @@ bool KnxdClient::connect(std::string_view socket_path) {
   }
 
   if (ret < 0) {
-    struct pollfd pfd{};
+    struct pollfd pfd {};
     pfd.fd = impl_->fd;
     pfd.events = POLLOUT;
-    if (::poll(&pfd, 1, 5000) <= 0) {
+    if (::poll(&pfd, 1, impl_->io_timeout_ms) <= 0) {
       ::close(impl_->fd);
       impl_->fd = -1;
       return false;
@@ -340,7 +341,7 @@ bool KnxdClient::open_group_socket(bool write_only) {
   DebugLog::knxd_send("open_group_socket", "-",
                       write_only ? "write_only=true" : "write_only=false");
 
-  if (!write_all(impl_->fd, msg.data(), msg.size())) {
+  if (!write_all(impl_->fd, msg.data(), msg.size(), impl_->handshake_timeout_ms)) {
     return false;
   }
 
@@ -385,7 +386,7 @@ bool KnxdClient::send_group_packet(uint16_t group_addr, const std::vector<uint8_
   DebugLog::knxd_send("group_packet", addr_str, "apdu=" + hex_encode(apdu.data(), apdu.size()));
 
   auto msg = build_group_packet(group_addr, apdu);
-  if (!write_all(impl_->fd, msg.data(), msg.size())) {
+  if (!write_all(impl_->fd, msg.data(), msg.size(), impl_->io_timeout_ms)) {
     // Write failed (e.g. EPIPE after knxd restart on a still-valid fd).
     // Reconnect and retry once.
     if (!reconnect()) {
@@ -393,7 +394,7 @@ bool KnxdClient::send_group_packet(uint16_t group_addr, const std::vector<uint8_
       return false;
     }
     msg = build_group_packet(group_addr, apdu);
-    if (!write_all(impl_->fd, msg.data(), msg.size())) {
+    if (!write_all(impl_->fd, msg.data(), msg.size(), impl_->io_timeout_ms)) {
       impl_->last_group_write_ = std::chrono::steady_clock::now();
       return false;
     }
@@ -415,7 +416,7 @@ bool KnxdClient::poll_group_telegram(uint16_t& out_group_addr, std::vector<uint8
   auto msg = read_message(impl_->fd, impl_->read_buffer_);
   if (!msg) {
     // Check if the connection died (POLLHUP) — reconnect and retry once.
-    struct pollfd pfd{};
+    struct pollfd pfd {};
     pfd.fd = impl_->fd;
     // NOLINTNEXTLINE(readability-implicit-bool-conversion)
     if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR)) != 0) {
@@ -474,6 +475,11 @@ void KnxdClient::set_handshake_timeout_ms(int timeout_ms) {
   impl_->handshake_timeout_ms = std::max(1, timeout_ms);
 }
 
+void KnxdClient::set_io_timeout_ms(int timeout_ms) {
+  std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+  impl_->io_timeout_ms = std::max(1, timeout_ms);
+}
+
 void KnxdClient::set_nonblocking(bool enable) {
   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
   if (impl_->fd < 0) {
@@ -505,7 +511,7 @@ KnxdClient::WaitResult KnxdClient::wait_for_activity(int timeout_ms) {
     return WaitResult::Error;
   }
 
-  struct pollfd pfd{};
+  struct pollfd pfd {};
   pfd.fd = fd;
   pfd.events = POLLIN;
   const int ret = ::poll(&pfd, 1, timeout_ms);

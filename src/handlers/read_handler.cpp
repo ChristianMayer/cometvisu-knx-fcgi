@@ -28,6 +28,7 @@
 
 #include "read_handler.h"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -36,6 +37,7 @@
 #include <string>
 #include <vector>
 
+#include "fcgi/client_transport.h"
 #include "knxd/knxd_client.h"
 #include "knxd/knxd_protocol.h"
 #include "knxd_status_json.h"
@@ -47,12 +49,22 @@
 
 namespace cvknxd {
 
+namespace {
+
+/// Maximum length of one wait slice.  Bounds how long a disconnect or a
+/// session supersede goes unnoticed while blocked on the condition variable.
+/// Data arrival still wakes the waiter immediately (broadcast).
+constexpr int kWaitSliceMs = 100;
+
+}  // namespace
+
 ReadHandler::ReadHandler(SharedGroupCache& cache, KnxdClientInterface& knxd, SessionStore& sessions,
-                         int longpoll_timeout_sec)
+                         int longpoll_timeout_sec, int hard_timeout_sec)
     : cache_(cache),
       knxd_(knxd),
       sessions_(sessions),
-      longpoll_timeout_sec_(longpoll_timeout_sec) {}
+      longpoll_timeout_sec_(longpoll_timeout_sec),
+      hard_timeout_sec_(hard_timeout_sec > 0 ? hard_timeout_sec : longpoll_timeout_sec) {}
 
 std::optional<int> ReadHandler::parse_timeout(std::string_view t_str) {
   if (t_str.empty()) {
@@ -69,7 +81,7 @@ std::optional<int> ReadHandler::parse_timeout(std::string_view t_str) {
   return val;
 }
 
-ReadResult ReadHandler::handle(std::string_view query_string) {
+ReadResult ReadHandler::handle(std::string_view query_string, int client_fd) {
   const QueryString params{query_string};
   ReadResult result;
 
@@ -88,8 +100,9 @@ ReadResult ReadHandler::handle(std::string_view query_string) {
     result.body = R"({"error":"missing address"})";
     return result;
   }
-  if (auto s_opt = params.get("s")) {
-    if (!sessions_.is_valid(*s_opt)) {
+  const auto session_opt = params.get("s");
+  if (session_opt) {
+    if (!sessions_.is_valid(*session_opt)) {
       result.http_status = 401;
       result.body = R"({"error":"invalid session"})";
       return result;
@@ -134,7 +147,10 @@ ReadResult ReadHandler::handle(std::string_view query_string) {
   // t<0: force initial read + no poll (spec: "nur aus dem Cache gelesen").
   if (t_provided && t_original == 0) {
     lastpos = 0;
-    timeout_sec = 1;  // short poll for immediate return after initial read
+    // Return immediately after the initial cache read.  Bus answers arrive
+    // asynchronously and are picked up by the next long-poll; waiting here
+    // would only add latency to the recovery path.
+    timeout_sec = 0;
   } else if (t_provided && t_original < 0) {
     lastpos = 0;
     timeout_sec = 0;  // no poll — return immediately
@@ -188,12 +204,15 @@ ReadResult ReadHandler::handle(std::string_view query_string) {
   // issue a GroupValueRead telegram.  The response arrives asynchronously and is
   // handled like a normal bus write by the cache reader process.  The response
   // to THIS request is returned immediately (non-blocking).
-  if (t_provided && t_original == 0) {
-    // Build GroupValueRead APDU: [0x00, 0x00] = A_GroupValue_Read
+  if (t_provided && t_original == 0 && cache_.knxd_status().available) {
+    // Build GroupValueRead APDU: [0x00, 0x00] = A_GroupValue_Read.
+    // Skip when the bus connection is known to be down: a reconnect attempt
+    // inside send_group_packet() would block this worker for seconds, and
+    // nothing can answer anyway.
     const std::vector<uint8_t> read_apdu = {0x00, 0x00};
     for (auto addr : eib_addrs) {
       if (!already_written.contains(addr)) {
-        knxd_.send_group_packet(addr, read_apdu);
+        (void)knxd_.send_group_packet(addr, read_apdu);
       }
     }
   }
@@ -210,25 +229,52 @@ ReadResult ReadHandler::handle(std::string_view query_string) {
   auto tstart = std::chrono::steady_clock::now();
   bool written = !already_written.empty();
 
-  while (timeout_sec > 0) {
-    // If the initial read already delivered data, skip the poll loop.
-    if (written) {
+  // Track this pending poll so a newer request of the same session can
+  // supersede it (R3).  RAII: always unregister on every exit path.
+  const bool will_poll = (timeout_sec > 0) && !written && session_opt.has_value();
+  SharedGroupCache::ActivePollHandle poll_handle;
+  if (will_poll) {
+    poll_handle = cache_.register_active_poll(*session_opt);
+  }
+  struct PollGuard {
+    SharedGroupCache& cache;
+    SharedGroupCache::ActivePollHandle handle;
+    ~PollGuard() { cache.unregister_active_poll(handle); }
+  } poll_guard{cache_, poll_handle};
+
+  const auto poll_deadline = tstart + std::chrono::seconds(timeout_sec);
+  const auto hard_deadline = tstart + std::chrono::seconds(hard_timeout_sec_);
+  const auto wait_deadline = std::min(poll_deadline, hard_deadline);
+
+  while (!written) {
+    // Cancellation: client disconnected, or a newer long-poll for the same
+    // session took over.  Release the worker right away.
+    if (is_client_disconnected(client_fd)) {
+      result.cancelled = true;
+      break;
+    }
+    if (poll_handle.valid() && cache_.is_poll_cancelled(poll_handle)) {
+      result.cancelled = true;
       break;
     }
 
-    const auto elapsed =
-        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - tstart)
-            .count();
-    int remaining = timeout_sec - static_cast<int>(elapsed);
-    if (remaining <= 0) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= wait_deadline) {
       break;
     }
+    const auto remaining_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(wait_deadline - now).count();
+    if (remaining_ms <= 0) {
+      break;
+    }
+    const int slice_ms = static_cast<int>(std::min<int64_t>(remaining_ms, kWaitSliceMs));
 
-    // Block on the shared condition variable — zero CPU.
-    // Wakes immediately when the cache reader pushes new data.
-    bool new_data = cache_.wait_for_new_data(remaining * 1000);
+    // Block on the shared condition variable — zero CPU while waiting.
+    // Data arrival wakes us immediately; a slice timeout just lets us
+    // re-check cancellation and the hard deadline.
+    const bool new_data = cache_.wait_for_new_data(slice_ms);
     if (!new_data) {
-      break;
+      continue;
     }
 
     // Query cache for entries newer than the client's last-known position.

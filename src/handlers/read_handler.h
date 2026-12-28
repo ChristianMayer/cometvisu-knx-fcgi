@@ -57,6 +57,9 @@ struct ReadResult {
   int http_status = 200;
   /// @brief JSON response body (e.g. {"d":{"1/2/3":"42"},"i":"141"}).
   std::string body;
+  /// True if the wait ended early because the client disconnected or a newer
+  /// long-poll for the same session superseded this one.
+  bool cancelled = false;
 };
 
 /**
@@ -79,8 +82,17 @@ struct ReadResult {
  */
 class ReadHandler {
 public:
+  /// Default long-poll response timeout (seconds).  Must stay above the
+  /// client's 60 s watchdog so a normal reconnect wins the race.
+  static constexpr int kDefaultLongpollTimeoutSec = 90;
+  /// Default hard/stale worker release (seconds).  Bounds how long a single
+  /// request can occupy a worker even if its client vanished or asked for a
+  /// larger t= value.
+  static constexpr int kDefaultHardTimeoutSec = 120;
+
   ReadHandler(SharedGroupCache& cache, KnxdClientInterface& knxd, SessionStore& sessions,
-              int longpoll_timeout_sec = 300);
+              int longpoll_timeout_sec = kDefaultLongpollTimeoutSec,
+              int hard_timeout_sec = kDefaultHardTimeoutSec);
 
   ~ReadHandler() = default;
 
@@ -92,14 +104,16 @@ public:
 
   /// @brief Process a read request.
   /// @param query_string Raw QUERY_STRING from FCGI (e.g. "a=1/2/3&t=5&i=140").
+  /// @param client_fd FastCGI client connection fd, or -1 if unknown.
   /// @return ReadResult with HTTP status code and JSON body.
-  [[nodiscard]] ReadResult handle(std::string_view query_string);
+  [[nodiscard]] ReadResult handle(std::string_view query_string, int client_fd = -1);
 
 private:
   SharedGroupCache& cache_;    // NOLINT — shared cache for group telegrams
   KnxdClientInterface& knxd_;  // NOLINT — for sending GroupValueRead on t=0
   SessionStore& sessions_;     // NOLINT
   int longpoll_timeout_sec_;
+  int hard_timeout_sec_;
 
   [[nodiscard]] static std::optional<int> parse_timeout(std::string_view t_str);
 };

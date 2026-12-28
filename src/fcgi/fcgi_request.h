@@ -45,6 +45,9 @@ struct FcgiRequest {
   std::string script_name;      // SCRIPT_NAME
   std::string path_info;        // PATH_INFO
   std::string server_protocol;  // e.g. "HTTP/1.1"
+  /// FastCGI client connection fd (direct-socket mode) or -1 when unknown.
+  /// Used by long-poll handlers to notice a client disconnect immediately.
+  int client_fd = -1;
 
   /// @brief Extract the endpoint path from the URI, sans query string.
   ///

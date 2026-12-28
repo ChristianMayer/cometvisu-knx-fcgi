@@ -46,7 +46,7 @@ namespace cvknxd {
 class Router {
 public:
   Router(KnxdClientInterface& knxd, SharedGroupCache& cache, SessionStore& sessions,
-         int longpoll_timeout_sec = 300, std::string base_url = "");
+         int longpoll_timeout_sec = 90, std::string base_url = "", int hard_timeout_sec = 120);
 
   /// @brief Dispatch a request and return the response.
   /// @param request The parsed FCGI request.

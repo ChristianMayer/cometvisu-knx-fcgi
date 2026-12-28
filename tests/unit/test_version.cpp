@@ -20,7 +20,7 @@
 using namespace cvknxd;
 
 TEST(VersionTest, ReturnsExpectedVersion) {
-  EXPECT_EQ(version(), "1.2.1");
+  EXPECT_EQ(version(), "1.2.2");
 }
 
 TEST(VersionTest, ApplicationName) {

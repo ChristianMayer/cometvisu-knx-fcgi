@@ -75,10 +75,11 @@ target_link_libraries(cvknxd_cache_reader PUBLIC cvknxd_knxd cvknxd_state cvknxd
 add_library(cvknxd_fcgi STATIC
     fcgi/fcgi_server.cpp
     fcgi/fcgi_request.cpp
+    fcgi/client_transport.cpp
 )
 
 target_include_directories(cvknxd_fcgi PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(cvknxd_fcgi PUBLIC ${FCGI_LIBRARY})
+target_link_libraries(cvknxd_fcgi PUBLIC ${FCGI_LIBRARY} cvknxd_state)
 
 # ---- Router library ----
 add_library(cvknxd_router STATIC
@@ -97,7 +98,7 @@ add_library(cvknxd_handlers STATIC
 )
 
 target_include_directories(cvknxd_handlers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(cvknxd_handlers PUBLIC cvknxd_knxd cvknxd_state cvknxd_util cvknxd_version)
+target_link_libraries(cvknxd_handlers PUBLIC cvknxd_knxd cvknxd_state cvknxd_util cvknxd_version cvknxd_fcgi)
 
 # ---- Main executable ----
 add_executable(cometvisu-knxd-fcgi

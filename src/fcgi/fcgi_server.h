@@ -40,6 +40,8 @@
 
 namespace cvknxd {
 
+class SharedGroupCache;
+
 /// Callback type for request handlers.
 /// Takes a parsed request and returns the response.
 using RequestHandler = std::function<FcgiResponse(const FcgiRequest&)>;
@@ -104,6 +106,13 @@ public:
   ///            the worker count).
   void set_concurrency_semaphore(sem_t* sem);
 
+  /// @brief Share the group cache for cross-process long-poll bookkeeping.
+  ///
+  /// Lets the accept loop cancel a pending long-poll of the same session (R3)
+  /// before it tries to acquire a long-poll worker slot, and wake the old
+  /// waiter so its worker is released first.
+  void set_shared_cache(SharedGroupCache* cache);
+
   /// @brief Open a TCP or Unix socket for direct FCGI connections.
   ///
   /// Once opened, the socket is automatically used by run() alongside the
@@ -145,8 +154,9 @@ private:
   int listen_fd_ = -1;
   FCGX_Request request_{};
   std::atomic<bool> shutdown_requested_{false};
-  sem_t* load_shed_sem_ = nullptr;    // shared semaphore for load shedding (/r only)
-  sem_t* concurrency_sem_ = nullptr;  // shared semaphore for long-poll (/r only)
+  sem_t* load_shed_sem_ = nullptr;            // shared semaphore for load shedding (/r only)
+  sem_t* concurrency_sem_ = nullptr;          // shared semaphore for long-poll (/r only)
+  SharedGroupCache* shared_cache_ = nullptr;  // active-poll registry (optional)
 
   /// Invoke the request handler, converting an exception into HTTP 500.
   ///
@@ -164,7 +174,8 @@ private:
   /// the global environ pointer, avoiding races when multiple threads
   /// would overwrite environ concurrently.
   /// @param envp  FCGI parameter array (FCGX_Request::envp).
-  [[nodiscard]] static FcgiRequest read_request(char** envp);
+  /// @param client_fd Client connection fd (FCGX_Request::ipcFd) or -1.
+  [[nodiscard]] static FcgiRequest read_request(char** envp, int client_fd);
 
   /// Write an FcgiResponse to the appropriate output stream.
   /// Uses FCGX_Request::out when in direct socket mode, FCGI stdout otherwise.

@@ -529,3 +529,62 @@ TEST_F(SharedGroupCacheTest, ReconnectingClearsTheOutage) {
   EXPECT_EQ(status.last_ok, 2000U);
   EXPECT_EQ(status.down_since, 0U);
 }
+
+// ================================================================
+// Active long-poll registry (R3 / U6)
+// ================================================================
+
+TEST_F(SharedGroupCacheTest, ActivePollRegisterAndUnregister) {
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+  const auto handle = cache_.register_active_poll("session-a");
+  ASSERT_TRUE(handle.valid());
+  EXPECT_EQ(cache_.active_poll_count(), 1U);
+  EXPECT_FALSE(cache_.is_poll_cancelled(handle));
+
+  cache_.unregister_active_poll(handle);
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+  EXPECT_TRUE(cache_.is_poll_cancelled(handle));
+}
+
+TEST_F(SharedGroupCacheTest, NewPollOfSameSessionCancelsTheOldOne) {
+  const auto old_handle = cache_.register_active_poll("session-a");
+  const auto other_handle = cache_.register_active_poll("session-b");
+
+  const auto new_handle = cache_.register_active_poll("session-a");
+  ASSERT_TRUE(new_handle.valid());
+
+  EXPECT_TRUE(cache_.is_poll_cancelled(old_handle));
+  EXPECT_FALSE(cache_.is_poll_cancelled(new_handle));
+  EXPECT_FALSE(cache_.is_poll_cancelled(other_handle))
+      << "a different session must not be affected";
+}
+
+TEST_F(SharedGroupCacheTest, SupersedeCancelsOnlyTheMatchingSession) {
+  const auto a = cache_.register_active_poll("session-a");
+  const auto b = cache_.register_active_poll("session-b");
+
+  EXPECT_EQ(cache_.supersede_active_polls("session-a"), 1);
+  EXPECT_TRUE(cache_.is_poll_cancelled(a));
+  EXPECT_FALSE(cache_.is_poll_cancelled(b));
+  EXPECT_EQ(cache_.supersede_active_polls("unknown"), 0);
+}
+
+TEST_F(SharedGroupCacheTest, AnonymousSessionIsNotTracked) {
+  // "0" is shared by every anonymous client — it must not supersede others.
+  const auto handle = cache_.register_active_poll("0");
+  EXPECT_FALSE(handle.valid());
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+  EXPECT_EQ(cache_.supersede_active_polls("0"), 0);
+}
+
+TEST_F(SharedGroupCacheTest, StaleUnregisterDoesNotClearAReusedSlot) {
+  auto first = cache_.register_active_poll("first");
+  cache_.unregister_active_poll(first);
+  auto second = cache_.register_active_poll("second");
+  ASSERT_TRUE(second.valid());
+
+  // The old handle must not clobber the new occupant of the reused slot.
+  cache_.unregister_active_poll(first);
+  EXPECT_EQ(cache_.active_poll_count(), 1U);
+  EXPECT_FALSE(cache_.is_poll_cancelled(second));
+}

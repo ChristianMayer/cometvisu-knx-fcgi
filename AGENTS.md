@@ -98,9 +98,17 @@ actual file content (e.g., `#pragma once` or `#include`).
 1. **Fork-based worker pool**: The FCGI accept loop uses multiple forked
    worker processes, each running its own `FCGX_Accept_r()` loop on the
    shared listen socket. The OS serializes accept calls across processes.
-   This is critical because long-poll `/r` requests block for up to 300
+   This is critical because long-poll `/r` requests block for up to 90
    seconds — without multiple workers, one long-poll would block all other
    clients. Worker count is configurable via `FCGI_WORKERS` (default: 20).
+   A small reserve of workers is never held by long-polls: only long-poll
+   requests take a concurrency token (capacity `FCGI_WORKERS` minus the
+   reserve), while immediate reads (`t=0`, `t<0`), `/w` and `/l` never do.
+   The hard/stale worker release is `LONGPOLL_HARD_TIMEOUT_SEC` (default 120 s,
+   twice the client's 60 s watchdog).  Long-poll waiters check the client
+   connection fd and the per-session active-poll registry in 100 ms slices;
+   a disconnect or a newer long-poll of the same session frees the worker
+   immediately (issue #1594).
    Each worker opens its own knxd connection.
    All shared state (KnxdClient, SessionStore) is protected by
    `std::mutex`/`std::recursive_mutex` for thread-safe access within each

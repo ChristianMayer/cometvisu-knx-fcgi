@@ -43,6 +43,21 @@ add_executable(test_concurrent_clients
 target_link_libraries(test_concurrent_clients PRIVATE cvknxd_fcgi cvknxd_util GTest::gtest GTest::gtest_main ${FCGI_LIBRARY} pthread)
 add_test(NAME test_concurrent_clients COMMAND test_concurrent_clients)
 
+add_executable(test_longpoll_lifecycle
+    test_longpoll_lifecycle.cpp
+)
+target_link_libraries(test_longpoll_lifecycle PRIVATE
+    cvknxd_fcgi
+    cvknxd_handlers
+    cvknxd_state
+    cvknxd_knxd
+    cvknxd_mocks
+    GTest::gtest
+    GTest::gtest_main
+    pthread
+)
+add_test(NAME test_longpoll_lifecycle COMMAND test_longpoll_lifecycle)
+
 add_executable(test_knxd_client_concurrency
     test_knxd_client_concurrency.cpp
 )

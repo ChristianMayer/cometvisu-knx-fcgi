@@ -92,7 +92,7 @@ extern "C" void handle_sigterm(int /*signum*/) {
 /// Set resource limits for long-running embedded operation.
 /// Called once at startup (before fork) so all children inherit the limits.
 void set_resource_limits() {
-  struct rlimit rl{};
+  struct rlimit rl {};
 
   // Limit file descriptors to prevent exhaustion from slow leaks.
   rl.rlim_cur = kMaxFileDescriptors;
@@ -169,7 +169,9 @@ int main(int argc, char* argv[]) {
           << "  FCGI_SOCKET           Direct FCGI socket (unset = spawn-fcgi mode)\n"
           << "  FCGI_WORKERS          Worker processes in direct socket mode (default: 20, "
              "max: 256)\n"
-          << "  LONGPOLL_TIMEOUT_SEC  Max seconds to wait in long-poll /r (default: 300)\n"
+          << "  LONGPOLL_TIMEOUT_SEC  Long-poll /r response timeout in seconds (default: 90,\n"
+          << "                        minimum: 60 — must stay above the 60 s client watchdog)\n"
+          << "  LONGPOLL_HARD_TIMEOUT_SEC  Hard/stale worker release in seconds (default: 120)\n"
           << "  ADDRESS_PREFIX        Namespace prefix for addresses without explicit prefix\n"
           << "                        (default: empty = no prefix, e.g. set to \"KNX\")\n"
           << "  BASE_URL              URL prefix advertised in login response (unset = omitted)\n"
@@ -204,7 +206,7 @@ int main(int argc, char* argv[]) {
   // the default BSD semantics of signal() the supervisor's wait() is restarted
   // transparently after the handler returns, so the shutdown flag is never
   // seen and the parent keeps waiting forever.
-  struct sigaction shutdown_action{};
+  struct sigaction shutdown_action {};
   shutdown_action.sa_handler = handle_sigterm;
   ::sigemptyset(&shutdown_action.sa_mask);
   shutdown_action.sa_flags = 0;
@@ -227,8 +229,18 @@ int main(int argc, char* argv[]) {
   //   - An attacker who can manipulate the web server's environment already has
   //     sufficient access to compromise the system directly.
   const char* knxd_socket = get_env_default("KNXD_SOCKET", "/run/knx");
-  int longpoll_timeout = parse_env_int("LONGPOLL_TIMEOUT_SEC", 300, 1, kMaxLongpollTimeoutSec);
+  // The backend wait must stay just above the client's 60 s watchdog so a
+  // quiet-bus reconnect wins the race.  Never configure it below 60 s.
+  int longpoll_timeout = parse_env_int(
+      "LONGPOLL_TIMEOUT_SEC", ReadHandler::kDefaultLongpollTimeoutSec, 60, kMaxLongpollTimeoutSec);
+  int hard_timeout = parse_env_int("LONGPOLL_HARD_TIMEOUT_SEC", ReadHandler::kDefaultHardTimeoutSec,
+                                   1, kMaxLongpollTimeoutSec);
   int num_workers = parse_env_int("FCGI_WORKERS", 20, 1, 256);
+  // Keep a small reserve of workers that are never held by a long-poll.  They
+  // serve t=0 recovery reads, /w and /l even while every long-poll slot is
+  // occupied, so a leaked long-poll can never block the whole installation.
+  const int reserved_workers = (num_workers >= 2) ? std::max(1, std::min(4, num_workers / 10)) : 0;
+  const int longpoll_slots = std::max(1, num_workers - reserved_workers);
 
   // ---- Address prefix (namespace) ----
   // When the client sends addresses without a namespace prefix (no colon),
@@ -253,7 +265,10 @@ int main(int argc, char* argv[]) {
   std::cout << "[INFO]   FCGI_SOCKET           "
             << (*fcgi_socket != '\0' ? fcgi_socket : "(not set, spawn-fcgi mode)") << "\n";
   std::cout << "[INFO]   FCGI_WORKERS          " << num_workers << "\n";
+  std::cout << "[INFO]   LONGPOLL_SLOTS        " << longpoll_slots
+            << " (reserved workers: " << reserved_workers << ")\n";
   std::cout << "[INFO]   LONGPOLL_TIMEOUT_SEC  " << longpoll_timeout << "\n";
+  std::cout << "[INFO]   LONGPOLL_HARD_TIMEOUT_SEC " << hard_timeout << "\n";
   std::cout << "[INFO]   ADDRESS_PREFIX        "
             << (*address_prefix != '\0' ? address_prefix : "(not set)") << "\n";
   std::cout << "[INFO]   BASE_URL              "
@@ -318,9 +333,11 @@ int main(int argc, char* argv[]) {
   // The knxd reference is for writes only — workers reconnect it as write-only.
   KnxdClient knxd_writer;
   Router router(knxd_writer, shared_cache, sessions, longpoll_timeout,
-                base_url != nullptr ? base_url : "");
+                base_url != nullptr ? base_url : "", hard_timeout);
 
-  // Register the request handler on the FCGI server
+  // Register the request handler on the FCGI server and share the cache for
+  // cross-process long-poll supersede bookkeeping.
+  server.set_shared_cache(&shared_cache);
   server.set_handler([&](const FcgiRequest& req) -> FcgiResponse { return router.route(req); });
 
   // ---- Run ----
@@ -343,17 +360,16 @@ int main(int argc, char* argv[]) {
 
     // ---- Load shedding semaphore ----
     // Shared semaphore to limit concurrent long-poll reads across workers.
-    // Initialized to num_workers so that when all workers are busy with
-    // long-poll reads, new read requests return empty immediately instead
-    // of queuing in the listen backlog.  Writes and logins never take a
-    // token, so they are always served.
+    // Initialized to longpoll_slots (num_workers minus the immediate-request
+    // reserve) so a long-poll never occupies the workers that must keep
+    // serving t=0 reads, writes and logins.
     sem_t* load_shed_sem = static_cast<sem_t*>(
         ::mmap(nullptr, sizeof(sem_t), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
     if (load_shed_sem == MAP_FAILED) {
       std::cerr << "[WARN] Failed to create load-shed semaphore: " << std::strerror(errno)
                 << " (continuing without load shedding)\n";
       load_shed_sem = nullptr;
-    } else if (::sem_init(load_shed_sem, 1, static_cast<unsigned>(num_workers)) != 0) {
+    } else if (::sem_init(load_shed_sem, 1, static_cast<unsigned>(longpoll_slots)) != 0) {
       std::cerr << "[WARN] Failed to init load-shed semaphore: " << std::strerror(errno)
                 << " (continuing without load shedding)\n";
       ::munmap(load_shed_sem, sizeof(sem_t));
@@ -373,7 +389,7 @@ int main(int argc, char* argv[]) {
       std::cerr << "[WARN] Failed to create concurrency semaphore: " << std::strerror(errno)
                 << " (continuing without concurrency limiting)\n";
       concurrency_sem = nullptr;
-    } else if (::sem_init(concurrency_sem, 1, static_cast<unsigned>(num_workers)) != 0) {
+    } else if (::sem_init(concurrency_sem, 1, static_cast<unsigned>(longpoll_slots)) != 0) {
       std::cerr << "[WARN] Failed to init concurrency semaphore: " << std::strerror(errno)
                 << " (continuing without concurrency limiting)\n";
       ::munmap(concurrency_sem, sizeof(sem_t));
@@ -447,6 +463,11 @@ int main(int argc, char* argv[]) {
         // ================================================
         ::prctl(PR_SET_PDEATHSIG, SIGTERM);
         (void)::signal(SIGTERM, SIG_DFL);
+
+        // Bound every knxd handshake/connect/write so a slow or unresponsive
+        // knxd can never hold this worker for seconds (R2).
+        knxd_writer.set_handshake_timeout_ms(1500);
+        knxd_writer.set_io_timeout_ms(1500);
 
         // Workers use write-only group sockets — the cache reader handles all
         // group telegram reception.
@@ -576,12 +597,12 @@ int main(int argc, char* argv[]) {
       // A worker that died while serving a request took its semaphore tokens
       // with it.  Restore at most one token per semaphore and never exceed the
       // initial capacity, so a crash cannot permanently shrink the pool.
-      const auto restore_semaphore = [num_workers](sem_t* sem) {
+      const auto restore_semaphore = [longpoll_slots](sem_t* sem) {
         if (sem == nullptr) {
           return;
         }
         int value = 0;
-        if (::sem_getvalue(sem, &value) == 0 && value < num_workers) {
+        if (::sem_getvalue(sem, &value) == 0 && value < longpoll_slots) {
           ::sem_post(sem);
         }
       };

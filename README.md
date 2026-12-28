@@ -48,8 +48,9 @@ FCGI_SOCKET=/tmp/cometvisu-fcgi.sock ./build/src/cometvisu-knxd-fcgi
 |-----------------------|------------|------------------------------------------|
 | `KNXD_SOCKET`         | `/run/knx` | Path to the knxd Unix socket             |
 | `FCGI_SOCKET`         | *(unset)*  | Direct FCGI socket (`:port` for TCP, or filesystem path for Unix socket). When set, the server runs standalone without `spawn-fcgi`. |
-| `FCGI_WORKERS`        | `20`       | Number of worker processes in direct socket mode (1–256). Each worker handles one concurrent client using `fork()`-based pre-forking. Idle workers cost ~few MB resident RAM each. |
-| `LONGPOLL_TIMEOUT_SEC`| `300`      | Max seconds to wait in long-poll `/r`    |
+| `FCGI_WORKERS`        | `20`       | Number of worker processes in direct socket mode (1–256). Each worker handles one concurrent client using `fork()`-based pre-forking. A small reserve of workers stays free for immediate requests (`t=0`, `/w`, `/l`) while every long-poll slot is busy. Idle workers cost ~few MB resident RAM each. |
+| `LONGPOLL_TIMEOUT_SEC`| `90`       | Long-poll `/r` response timeout in seconds (minimum 60; must stay above the client's 60 s watchdog) |
+| `LONGPOLL_HARD_TIMEOUT_SEC` | `120` | Hard/stale worker release in seconds |
 | `BASE_URL`            | *(unset)*  | When set, the login (`/l`) response includes a config object `"c"` with `"baseURL"` set to this value. Used by the web server to advertise the URL prefix under which the backend is reachable (e.g. `/proxy/visu`). |
 | `DEBUG_BACKEND`       | *(unset)*  | Set to `1` to enable debug logging to stderr |
 
@@ -57,16 +58,24 @@ At startup, the server logs the effective values of all configuration
 environment variables to stdout:
 
 ```
-[INFO] cometvisu-knxd-fcgi 1.2.1 starting
+[INFO] cometvisu-knxd-fcgi 1.2.2 starting
 [INFO] Configuration:
 [INFO]   KNXD_SOCKET           /run/knx
 [INFO]   FCGI_SOCKET           (not set, spawn-fcgi mode)
 [INFO]   FCGI_WORKERS          10
-[INFO]   LONGPOLL_TIMEOUT_SEC  300
+[INFO]   LONGPOLL_SLOTS        8 (reserved workers: 1)
+[INFO]   LONGPOLL_TIMEOUT_SEC  90
+[INFO]   LONGPOLL_HARD_TIMEOUT_SEC 120
 [INFO]   ADDRESS_PREFIX        (not set)
 [INFO]   BASE_URL              /proxy/visu
 [INFO]   DEBUG_BACKEND         1
 ```
+
+### Soak tests
+
+The long-poll worker lifecycle can be exercised against the real binary and a
+small fake eibd socket with `tools/soak_longpoll.py` (`--quick` for a short
+smoke run; without it the P2 soak runs 100 concurrent clients for 5 minutes).
 
 ### FastCGI environment variables
 

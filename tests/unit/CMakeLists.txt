@@ -115,3 +115,9 @@ add_executable(test_shared_group_cache
 )
 target_link_libraries(test_shared_group_cache PRIVATE cvknxd_state GTest::gtest GTest::gtest_main)
 add_test(NAME test_shared_group_cache COMMAND test_shared_group_cache)
+
+add_executable(test_client_transport
+    test_client_transport.cpp
+)
+target_link_libraries(test_client_transport PRIVATE cvknxd_fcgi GTest::gtest GTest::gtest_main)
+add_test(NAME test_client_transport COMMAND test_client_transport)

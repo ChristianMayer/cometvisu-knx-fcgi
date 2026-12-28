@@ -23,9 +23,9 @@
 namespace cvknxd {
 
 Router::Router(KnxdClientInterface& knxd, SharedGroupCache& cache, SessionStore& sessions,
-               int longpoll_timeout_sec, std::string base_url)
+               int longpoll_timeout_sec, std::string base_url, int hard_timeout_sec)
     : login_handler_(sessions, std::move(base_url)),
-      read_handler_(cache, knxd, sessions, longpoll_timeout_sec),
+      read_handler_(cache, knxd, sessions, longpoll_timeout_sec, hard_timeout_sec),
       write_handler_(knxd, sessions, &cache) {}
 
 FcgiResponse Router::route(const FcgiRequest& request) {
@@ -38,7 +38,7 @@ FcgiResponse Router::route(const FcgiRequest& request) {
     std::string body = login_handler_.handle(request.query_string);
     response.body = std::move(body);
   } else if (path == "/r") {
-    auto result = read_handler_.handle(request.query_string);
+    auto result = read_handler_.handle(request.query_string, request.client_fd);
     response.status_code = result.http_status;
     response.body = std::move(result.body);
   } else if (path == "/w") {

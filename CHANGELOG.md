@@ -5,7 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.2.2] — 2026-12-28
+
+### Fixed
+
+- **Aborted long-polls no longer strand workers or starve the pool**
+  ([CometVisu#1594](https://github.com/CometVisu/CometVisu/issues/1594)).
+  A pending `/r` long-poll now checks the FastCGI client connection and is
+  cancelled within one short wait slice when the client goes away; a newer
+  long-poll of the same session supersedes the older one through a
+  cross-process shared-memory registry.  Both paths release the long-poll
+  worker immediately.
+- **`t=0` recovery reads never take a long-poll worker slot.**  Immediate
+  reads (`t=0` full read and `t<0` cache-only) bypass the concurrency tokens,
+  and a small reserve of workers stays free for them, so `t=0` answers `200`
+  in milliseconds even while every long-poll slot is occupied.  `t=0` also
+  returns immediately instead of polling for a second.
+- **Bounded timeouts:** the long-poll response timeout defaults to 90 s
+  (`LONGPOLL_TIMEOUT_SEC`, minimum 60 s) and a hard/stale worker release of
+  120 s (`LONGPOLL_HARD_TIMEOUT_SEC`) bounds any single request.  Knxd
+  connect/handshake/write calls are bounded so a slow knxd cannot hold a
+  worker.
+- The long-poll concurrency tokens are released as soon as the request
+  handler returns, before the response is flushed to the upstream connection.
 
 ## [1.2.1] — 2026-11-15
 

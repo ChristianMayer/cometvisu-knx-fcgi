@@ -20,8 +20,23 @@
 
 #include <cerrno>
 #include <cstring>
+#include <string>
 
 namespace cvknxd {
+
+namespace {
+
+/// Lock a process-shared robust mutex, recovering an abandoned owner.
+int lock_robust(pthread_mutex_t* mutex) {
+  const int rc = ::pthread_mutex_lock(mutex);
+  if (rc == EOWNERDEAD) {
+    ::pthread_mutex_consistent(mutex);
+    return 0;
+  }
+  return rc;
+}
+
+}  // namespace
 
 SharedGroupCache::~SharedGroupCache() {
   if (data_ != nullptr && owns_mmap_) {
@@ -72,6 +87,20 @@ bool SharedGroupCache::create() {
     return false;
   }
   ::pthread_condattr_destroy(&cond_attr);
+
+  // Initialize the process-shared mutex guarding the active-poll registry.
+  ::pthread_mutexattr_t poll_attr;
+  ::pthread_mutexattr_init(&poll_attr);
+  ::pthread_mutexattr_setpshared(&poll_attr, PTHREAD_PROCESS_SHARED);
+  ::pthread_mutexattr_setrobust(&poll_attr, PTHREAD_MUTEX_ROBUST);
+  if (::pthread_mutex_init(&d->poll_mutex, &poll_attr) != 0) {
+    ::pthread_mutexattr_destroy(&poll_attr);
+    ::pthread_cond_destroy(&d->cond);
+    ::pthread_mutex_destroy(&d->mutex);
+    ::munmap(region, sizeof(SharedCacheData));
+    return false;
+  }
+  ::pthread_mutexattr_destroy(&poll_attr);
 
   data_ = d;
   owns_mmap_ = true;
@@ -277,7 +306,7 @@ bool SharedGroupCache::wait_for_new_data(int timeout_ms) {
   }
 
   // Compute absolute timeout using monotonic clock.
-  struct timespec ts{};
+  struct timespec ts {};
   ::clock_gettime(CLOCK_MONOTONIC, &ts);
   int64_t total_ns =
       static_cast<int64_t>(ts.tv_nsec) + static_cast<int64_t>(timeout_ms) * 1'000'000LL;
@@ -342,6 +371,138 @@ SharedGroupCache::KnxdStatus SharedGroupCache::knxd_status() const {
   status.last_ok = data_->knxd_last_ok.load();
   status.down_since = data_->knxd_down_since.load();
   return status;
+}
+
+// ---- Active long-poll registry ----
+
+SharedGroupCache::ActivePollHandle SharedGroupCache::register_active_poll(
+    std::string_view session) {
+  ActivePollHandle handle;
+  // The anonymous session "0" is shared by every anonymous client and is not
+  // a per-browser identity — tracking it would make two panels cancel each
+  // other.  Such clients rely on disconnect detection and the timeout only.
+  if (data_ == nullptr || session.empty() || session == "0") {
+    return handle;
+  }
+  if (lock_robust(&data_->poll_mutex) != 0) {
+    return handle;
+  }
+
+  // Supersede any older pending poll of this session first.  The cancelled
+  // entry stays in its slot until its owner unregisters it (or the slot is
+  // reused); marking state=2 keeps the handle's generation stable.
+  bool cancelled_any = false;
+  const std::string key{session.substr(0, kActivePollSessionMax - 1)};
+  for (size_t i = 0; i < kActivePollCapacity; ++i) {
+    auto& entry = data_->active_polls[i];
+    if (entry.state == 1 && key == entry.session) {
+      entry.state = 2;
+      cancelled_any = true;
+    }
+  }
+
+  // Claim a free slot, falling back to reusing a cancelled (orphaned) one.
+  size_t chosen = kActivePollCapacity;
+  for (size_t i = 0; i < kActivePollCapacity; ++i) {
+    if (data_->active_polls[i].state == 0) {
+      chosen = i;
+      break;
+    }
+  }
+  if (chosen == kActivePollCapacity) {
+    for (size_t i = 0; i < kActivePollCapacity; ++i) {
+      if (data_->active_polls[i].state == 2) {
+        chosen = i;
+        break;
+      }
+    }
+  }
+  if (chosen < kActivePollCapacity) {
+    auto& entry = data_->active_polls[chosen];
+    entry.state = 1;
+    entry.generation++;
+    entry.owner_pid = static_cast<uint32_t>(::getpid());
+    std::memset(entry.session, 0, sizeof(entry.session));
+    std::memcpy(entry.session, key.data(), key.size());
+    handle.slot = static_cast<uint32_t>(chosen);
+    handle.generation = entry.generation;
+  }
+
+  ::pthread_mutex_unlock(&data_->poll_mutex);
+  if (cancelled_any) {
+    notify_all();
+  }
+  return handle;
+}
+
+void SharedGroupCache::unregister_active_poll(ActivePollHandle handle) {
+  if (data_ == nullptr || !handle.valid()) {
+    return;
+  }
+  if (lock_robust(&data_->poll_mutex) != 0) {
+    return;
+  }
+  auto& entry = data_->active_polls[handle.slot];
+  // Only clear our own entry — a reused slot belongs to a newer poll and has
+  // a newer generation.  Both active (1) and cancelled (2) entries are ours.
+  if (entry.state != 0 && entry.generation == handle.generation) {
+    entry.state = 0;
+    std::memset(entry.session, 0, sizeof(entry.session));
+  }
+  ::pthread_mutex_unlock(&data_->poll_mutex);
+}
+
+bool SharedGroupCache::is_poll_cancelled(ActivePollHandle handle) const {
+  if (data_ == nullptr || !handle.valid()) {
+    return false;
+  }
+  if (lock_robust(&data_->poll_mutex) != 0) {
+    return false;
+  }
+  const auto& entry = data_->active_polls[handle.slot];
+  const bool cancelled = (entry.state != 1 || entry.generation != handle.generation);
+  ::pthread_mutex_unlock(&data_->poll_mutex);
+  return cancelled;
+}
+
+int SharedGroupCache::supersede_active_polls(std::string_view session) {
+  if (data_ == nullptr || session.empty() || session == "0") {
+    return 0;
+  }
+  if (lock_robust(&data_->poll_mutex) != 0) {
+    return 0;
+  }
+  const std::string key{session.substr(0, kActivePollSessionMax - 1)};
+  int cancelled = 0;
+  for (size_t i = 0; i < kActivePollCapacity; ++i) {
+    auto& entry = data_->active_polls[i];
+    if (entry.state == 1 && key == entry.session) {
+      entry.state = 2;
+      ++cancelled;
+    }
+  }
+  ::pthread_mutex_unlock(&data_->poll_mutex);
+  if (cancelled > 0) {
+    notify_all();
+  }
+  return cancelled;
+}
+
+size_t SharedGroupCache::active_poll_count() const {
+  if (data_ == nullptr) {
+    return 0;
+  }
+  if (lock_robust(&data_->poll_mutex) != 0) {
+    return 0;
+  }
+  size_t count = 0;
+  for (const auto& entry : data_->active_polls) {
+    if (entry.state == 1) {
+      ++count;
+    }
+  }
+  ::pthread_mutex_unlock(&data_->poll_mutex);
+  return count;
 }
 
 }  // namespace cvknxd

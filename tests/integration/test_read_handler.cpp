@@ -15,6 +15,8 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <thread>
 
 #include "handlers/read_handler.h"
@@ -1171,4 +1173,133 @@ TEST_F(ReadHandlerTest, HasNoKnxdBlockWhileKnxdIsAvailable) {
 
   EXPECT_EQ(r.http_status, 200);
   EXPECT_EQ(r.body.find("\"knxd\""), std::string::npos) << r.body;
+}
+
+// ================================================================
+// Long-poll worker lifecycle (issue #1594)
+// ================================================================
+
+/// R4: t=0 is the client's recovery path and must return immediately even
+/// on a cache miss — it used to poll for up to a second.
+TEST_F(ReadHandlerTest, TZeroReturnsImmediatelyOnCacheMiss) {
+  cache_.publish_knxd_status(true, 1000);
+  ReadHandler handler(cache_, knxd_, sessions_);
+
+  const auto start = std::chrono::steady_clock::now();
+  auto r = handler.handle("a=1/2/3&t=0");
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  EXPECT_EQ(r.http_status, 200);
+  EXPECT_LT(elapsed_ms, 100) << "t=0 must not wait for bus answers";
+  EXPECT_NE(r.body.find("\"d\":{}"), std::string::npos);
+}
+
+/// U4: a request that asks for a long timeout is still released by the hard
+/// stale-worker deadline (configured short here), and the registry is clean.
+TEST_F(ReadHandlerTest, HardTimeoutReleasesTheWorker) {
+  ReadHandler handler(cache_, knxd_, sessions_, /*longpoll_timeout_sec=*/30,
+                      /*hard_timeout_sec=*/1);
+
+  const auto start = std::chrono::steady_clock::now();
+  auto r = handler.handle("a=1/2/3&t=30&s=0");
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  EXPECT_EQ(r.http_status, 200);
+  EXPECT_LT(elapsed_ms, 2500) << "the hard timeout must free the worker";
+  EXPECT_GE(elapsed_ms, 700);
+  EXPECT_EQ(cache_.active_poll_count(), 0U) << "the poll registration must be released";
+}
+
+/// U5: the handler loop is bounded by the requested timeout and does not read
+/// from knxd itself; a slow/absent bus must not hold the worker longer.
+TEST_F(ReadHandlerTest, LongPollIsBoundedByTheConfiguredTimeout) {
+  cache_.publish_knxd_status(true, 1000);
+  ReadHandler handler(cache_, knxd_, sessions_);
+
+  const auto start = std::chrono::steady_clock::now();
+  auto r = handler.handle("a=1/2/3&t=1&s=0");
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  EXPECT_EQ(r.http_status, 200);
+  EXPECT_GE(elapsed_ms, 800);
+  EXPECT_LT(elapsed_ms, 2500);
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+}
+
+/// R2: with knxd unavailable, t=0 must not try to (re)connect to the bus —
+/// that would block the worker for seconds.  It returns cached data + outage.
+TEST_F(ReadHandlerTest, TZeroSkipsBusReadWhileKnxdIsUnavailable) {
+  cache_.push(0x0A03, {0x42});
+  cache_.publish_knxd_status(false, 1500);
+  ReadHandler handler(cache_, knxd_, sessions_);
+
+  const auto start = std::chrono::steady_clock::now();
+  auto r = handler.handle("a=1/2/3&a=1/3/4&t=0");
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  EXPECT_LT(elapsed_ms, 100);
+  EXPECT_TRUE(knxd_.sent_packets().empty()) << "no GroupValueRead while the bus is down";
+  EXPECT_NE(r.body.find("\"42\""), std::string::npos);
+  EXPECT_NE(r.body.find("\"knxd\":{"), std::string::npos) << r.body;
+  EXPECT_NE(r.body.find("\"ok\":false"), std::string::npos) << r.body;
+}
+
+/// U6: two concurrent long-polls of the same session — the newer one
+/// supersedes the older one, which returns promptly and releases its worker.
+TEST_F(ReadHandlerTest, NewerLongPollSupersedesTheOlderOne) {
+  const std::string sid = sessions_.create_session(false);
+  ReadResult older_result;
+  std::chrono::steady_clock::time_point older_done{};
+  std::jthread older([&] {
+    ReadHandler older_handler(cache_, knxd_, sessions_, /*longpoll=*/10, /*hard=*/10);
+    older_result = older_handler.handle("a=1/2/3&t=10&s=" + sid);
+    older_done = std::chrono::steady_clock::now();
+  });
+
+  // Wait until the first poll has registered (it is now blocked).
+  const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (cache_.active_poll_count() == 0 && std::chrono::steady_clock::now() < wait_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_EQ(cache_.active_poll_count(), 1U);
+
+  ReadHandler newer_handler(cache_, knxd_, sessions_, /*longpoll=*/1, /*hard=*/1);
+  const auto newer_start = std::chrono::steady_clock::now();
+  auto newer_result = newer_handler.handle("a=1/2/3&t=1&s=" + sid);
+
+  older.join();
+  const auto older_return_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(older_done - newer_start).count();
+
+  EXPECT_EQ(newer_result.http_status, 200);
+  EXPECT_EQ(older_result.http_status, 200);
+  EXPECT_TRUE(older_result.cancelled) << "the older poll must be cancelled by the newer one";
+  EXPECT_LT(older_return_ms, 800) << "the older worker must be freed promptly";
+  EXPECT_EQ(cache_.active_poll_count(), 0U);
+}
+
+/// U7: existing error/outage JSON shapes stay unchanged.
+TEST_F(ReadHandlerTest, ExistingErrorShapesAreUnchanged) {
+  ReadHandler handler(cache_, knxd_, sessions_);
+
+  auto invalid = handler.handle("a=not-a-group-address&t=0");
+  EXPECT_EQ(invalid.http_status, 404);
+  EXPECT_EQ(invalid.body, R"({"error":"no valid addresses"})");
+
+  cache_.publish_knxd_status(true, 1000);
+  cache_.publish_knxd_status(false, 1500);
+  auto outage = handler.handle("a=1/2/3&t=-1");
+  EXPECT_EQ(outage.http_status, 503);
+  EXPECT_NE(outage.body.find("\"d\":{}"), std::string::npos) << outage.body;
+  EXPECT_NE(outage.body.find("\"knxd\":{\"ok\":false,\"since\":1500,\"lastOk\":1000}"),
+            std::string::npos)
+      << outage.body;
 }

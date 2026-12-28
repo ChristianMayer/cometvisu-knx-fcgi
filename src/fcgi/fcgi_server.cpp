@@ -36,11 +36,15 @@
 #include <unistd.h>
 
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <thread>
 
+#include "../state/shared_group_cache.h"
 #include "../util/debug_log.h"
+#include "../util/query_string.h"
 
 // POSIX environment pointer — used by the no-arg read_request() overload
 // via getenv().  The direct-socket and multithreaded paths pass the
@@ -91,6 +95,26 @@ private:
   sem_t* sem_ = nullptr;
 };
 
+/// True for a /r request that may block (long-poll).  Immediate reads —
+/// t=0 (full read) and t<0 (cache only) — never take a worker token so the
+/// recovery path can never be rejected with 503.
+bool is_long_poll_request(const FcgiRequest& req) {
+  if (req.path() != "/r") {
+    return false;
+  }
+  const QueryString params{req.query_string};
+  const auto t = params.get("t");
+  if (!t) {
+    return true;  // no t= → default long-poll
+  }
+  int value = 0;
+  const auto [ptr, ec] = std::from_chars(t->data(), t->data() + t->size(), value);
+  if (ec != std::errc{} || ptr != t->data() + t->size()) {
+    return false;  // invalid t is rejected immediately by the handler
+  }
+  return value > 0;
+}
+
 }  // namespace
 
 FcgiServer::FcgiServer() = default;
@@ -109,6 +133,10 @@ void FcgiServer::set_load_shed_semaphore(sem_t* sem) {
 
 void FcgiServer::set_concurrency_semaphore(sem_t* sem) {
   concurrency_sem_ = sem;
+}
+
+void FcgiServer::set_shared_cache(SharedGroupCache* cache) {
+  shared_cache_ = cache;
 }
 
 FcgiResponse FcgiServer::invoke_handler(const FcgiRequest& request) {
@@ -186,52 +214,84 @@ int FcgiServer::run() {
       // The reference eibread-cgi used getenv() which reads from the
       // global `environ` pointer.  We pass envp directly instead, which
       // is thread-safe and avoids the need to set `environ = request_.envp`.
-      const FcgiRequest req = read_request(request_.envp);
+      const FcgiRequest req = read_request(request_.envp, request_.ipcFd);
 
       // ---- Capacity limiting for long-poll reads only ----
-      // Only /r can hold a worker for hundreds of seconds, so only /r takes a
-      // token.  Writes (/w) and logins (/l) finish in microseconds and must
-      // never be rejected — a spurious 503 here surfaces in CometVisu as a
-      // failed switch operation.
+      // Only a blocking /r can hold a worker for a long time, so only a
+      // long-poll takes a token.  Immediate reads (t=0 / t<0), writes (/w) and
+      // logins (/l) finish in microseconds and must never be rejected — the
+      // client uses t=0 as its recovery path and a spurious 503 here surfaces
+      // in CometVisu as a failed switch operation.
       //
-      // The tokens are released by their destructors at the end of this
-      // iteration, so every exit path (early `continue`, throwing handler)
-      // returns the capacity.  A leaked token permanently shrinks the pool.
+      // The tokens are released explicitly right after the handler returns
+      // (and by their destructors on every early exit path), so a slow
+      // response flush or a throwing handler can never leak a token.  A
+      // leaked token permanently shrinks the pool.
       SemToken concurrency_token;
       SemToken load_shed_token;
-      if (req.path() == "/r") {
-        if (concurrency_sem_ != nullptr) {
-          if (::sem_trywait(concurrency_sem_) != 0) {
-            // All workers busy — return 503 immediately
-            FcgiResponse busy_resp;
-            busy_resp.status_code = 503;
-            busy_resp.body = R"({"error":"all workers busy"})";
-            write_response(busy_resp);
-            FCGX_Finish_r(&request_);
+      if (is_long_poll_request(req)) {
+        // R3: a new long-poll of the same session supersedes the old one.
+        // Cancel it and wake its waiter before trying to get a slot, then
+        // allow a short grace period for that worker to release its token.
+        bool superseded = false;
+        if (shared_cache_ != nullptr) {
+          const QueryString params{req.query_string};
+          if (const auto s = params.get("s")) {
+            superseded = shared_cache_->supersede_active_polls(*s) > 0;
+          }
+        }
+        const auto retry_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        int token_failure = 0;  // 0 = ok, 1 = concurrency, 2 = load shed
+        while (true) {
+          if (concurrency_sem_ != nullptr && ::sem_trywait(concurrency_sem_) != 0) {
+            if (!superseded || std::chrono::steady_clock::now() >= retry_deadline) {
+              token_failure = 1;
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
           }
           concurrency_token = SemToken(concurrency_sem_);
-        }
-        if (load_shed_sem_ != nullptr) {
-          // sem_trywait returns 0 on success, -1 with EAGAIN if exhausted
-          if (::sem_trywait(load_shed_sem_) != 0) {
-            // All workers busy with long-polls — return empty immediately.
-            // The client will retry, and this frees up the accept queue for
-            // write requests which complete quickly.
-            FcgiResponse empty_resp;
-            empty_resp.status_code = 503;
-            empty_resp.body = R"({"error":"too many long-poll requests"})";
-            write_response(empty_resp);
-            FCGX_Finish_r(&request_);
+          if (load_shed_sem_ != nullptr && ::sem_trywait(load_shed_sem_) != 0) {
+            concurrency_token.release();
+            if (!superseded || std::chrono::steady_clock::now() >= retry_deadline) {
+              token_failure = 2;
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
           }
           load_shed_token = SemToken(load_shed_sem_);
+          break;
+        }
+        if (token_failure == 1) {
+          FcgiResponse busy_resp;
+          busy_resp.status_code = 503;
+          busy_resp.body = R"({"error":"all workers busy"})";
+          write_response(busy_resp);
+          FCGX_Finish_r(&request_);
+          continue;
+        }
+        if (token_failure == 2) {
+          FcgiResponse empty_resp;
+          empty_resp.status_code = 503;
+          empty_resp.body = R"({"error":"too many long-poll requests"})";
+          write_response(empty_resp);
+          FCGX_Finish_r(&request_);
+          continue;
         }
       }
 
       DebugLog::http_request(req.request_method, req.request_uri);
 
       const FcgiResponse resp = invoke_handler(req);
+      // The long-poll wait is over as soon as the handler returns.  Return
+      // the capacity now — before writing/flushing the response, which may
+      // block until the upstream connection finishes — so a slow client or
+      // proxy cannot keep a long-poll slot occupied.
+      concurrency_token.release();
+      load_shed_token.release();
 
       DebugLog::http_response(resp.status_code, resp.body);
 
@@ -282,7 +342,7 @@ void FcgiServer::shutdown() {
     // the pathological case where multiple workers were stuck in accept()
     // simultaneously and the kernel delivered the shutdown signal to only
     // one of them.
-    struct sockaddr_un addr{};
+    struct sockaddr_un addr {};
     socklen_t addr_len = sizeof(addr);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     if (::getsockname(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), &addr_len) == 0) {
@@ -370,8 +430,9 @@ FcgiRequest FcgiServer::read_request() {
   return req;
 }
 
-FcgiRequest FcgiServer::read_request(char** envp) {
+FcgiRequest FcgiServer::read_request(char** envp, int client_fd) {
   FcgiRequest req;
+  req.client_fd = client_fd;
 
   if (envp == nullptr) {
     return req;

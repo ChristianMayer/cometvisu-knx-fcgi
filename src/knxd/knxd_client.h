@@ -123,6 +123,11 @@ public:
   /// blocks the caller forever (this used to hang /w requests).
   void set_handshake_timeout_ms(int timeout_ms);
 
+  /// @brief Maximum time a connect/write may block before giving up.
+  ///
+  /// Bounds how long a handler can be held by a slow or unresponsive knxd.
+  void set_io_timeout_ms(int timeout_ms);
+
   [[nodiscard]] WaitResult wait_for_activity(int timeout_ms) override;
 
 private:
