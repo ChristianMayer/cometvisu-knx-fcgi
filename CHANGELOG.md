@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Aborted long-poll reads no longer exhaust the worker pool.**  When a
+  CometVisu client aborted a `/r` long-poll (page change, visibility change,
+  watchdog restart, closed tab), the worker kept blocking on the shared
+  condition variable until the full long-poll timeout (up to 300 s) while
+  holding its semaphore token.  A burst of aborted requests therefore made every
+  new read answer `503 {"error":"all workers busy"}` for minutes.  The long-poll
+  wait is now sliced and checks whether the FastCGI connection has been closed
+  by the web server (`is_fcgi_client_gone()` in `src/fcgi/client_connection.cpp`,
+  using `POLLRDHUP`/`POLLHUP` — pending protocol bytes are not mistaken for a
+  disconnect).  An aborted request now releases its worker within ~200 ms;
+  connected clients still get the full long-poll wait, and the response
+  protocol is unchanged.
+
 ## [1.2.1] — 2026-11-15
 
 ### Fixed

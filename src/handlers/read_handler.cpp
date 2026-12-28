@@ -28,6 +28,7 @@
 
 #include "read_handler.h"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -46,6 +47,12 @@
 #include "util/query_string.h"
 
 namespace cvknxd {
+
+/// Interval between client-abort checks while a long-poll waits on the
+/// shared condition variable.  The wait is sliced so an aborted request
+/// releases its worker (and its semaphore token) within this interval
+/// instead of blocking until the long-poll timeout (up to 300 s).
+inline constexpr int kAbortCheckSliceMs = 200;
 
 ReadHandler::ReadHandler(SharedGroupCache& cache, KnxdClientInterface& knxd, SessionStore& sessions,
                          int longpoll_timeout_sec)
@@ -69,7 +76,8 @@ std::optional<int> ReadHandler::parse_timeout(std::string_view t_str) {
   return val;
 }
 
-ReadResult ReadHandler::handle(std::string_view query_string) {
+ReadResult ReadHandler::handle(std::string_view query_string,
+                               const ClientGoneCheck& is_client_gone) {
   const QueryString params{query_string};
   ReadResult result;
 
@@ -207,7 +215,8 @@ ReadResult ReadHandler::handle(std::string_view query_string) {
   }
 
   // ---- Poll loop — wait on shared condition variable, query delta ----
-  auto tstart = std::chrono::steady_clock::now();
+  const auto tstart = std::chrono::steady_clock::now();
+  const auto deadline = tstart + std::chrono::seconds(timeout_sec);
   bool written = !already_written.empty();
 
   while (timeout_sec > 0) {
@@ -216,19 +225,35 @@ ReadResult ReadHandler::handle(std::string_view query_string) {
       break;
     }
 
-    const auto elapsed =
-        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - tstart)
-            .count();
-    int remaining = timeout_sec - static_cast<int>(elapsed);
-    if (remaining <= 0) {
+    // The HTTP client may have aborted the long-poll (page change, watchdog
+    // restart, closed tab).  Stop waiting so this worker and its semaphore
+    // token are released promptly instead of blocking for the full timeout.
+    // When that happens the response is discarded by the web server anyway;
+    // returning the values gathered so far keeps the protocol unchanged.
+    if (is_client_gone && is_client_gone()) {
       break;
     }
 
-    // Block on the shared condition variable — zero CPU.
-    // Wakes immediately when the cache reader pushes new data.
-    bool new_data = cache_.wait_for_new_data(remaining * 1000);
-    if (!new_data) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
       break;
+    }
+
+    const int remaining_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    if (remaining_ms <= 0) {
+      break;
+    }
+
+    // Slice the wait when abort detection is available so a disconnect is
+    // noticed within kAbortCheckSliceMs.  Without a check, block for the full
+    // remaining time on the shared condition variable — zero CPU.  Either
+    // way, wakeup on new bus data is immediate.
+    const int wait_ms = is_client_gone ? std::min(remaining_ms, kAbortCheckSliceMs) : remaining_ms;
+
+    bool new_data = cache_.wait_for_new_data(wait_ms);
+    if (!new_data) {
+      continue;  // slice elapsed — re-check abort and deadline
     }
 
     // Query cache for entries newer than the client's last-known position.

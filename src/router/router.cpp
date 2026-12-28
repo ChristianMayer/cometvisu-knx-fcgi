@@ -38,7 +38,7 @@ FcgiResponse Router::route(const FcgiRequest& request) {
     std::string body = login_handler_.handle(request.query_string);
     response.body = std::move(body);
   } else if (path == "/r") {
-    auto result = read_handler_.handle(request.query_string);
+    auto result = read_handler_.handle(request.query_string, request.is_client_gone);
     response.status_code = result.http_status;
     response.body = std::move(result.body);
   } else if (path == "/w") {

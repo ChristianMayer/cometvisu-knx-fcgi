@@ -75,6 +75,7 @@ target_link_libraries(cvknxd_cache_reader PUBLIC cvknxd_knxd cvknxd_state cvknxd
 add_library(cvknxd_fcgi STATIC
     fcgi/fcgi_server.cpp
     fcgi/fcgi_request.cpp
+    fcgi/client_connection.cpp
 )
 
 target_include_directories(cvknxd_fcgi PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

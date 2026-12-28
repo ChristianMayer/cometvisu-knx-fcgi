@@ -41,6 +41,7 @@
 #include <iostream>
 
 #include "../util/debug_log.h"
+#include "client_connection.h"
 
 // POSIX environment pointer — used by the no-arg read_request() overload
 // via getenv().  The direct-socket and multithreaded paths pass the
@@ -186,7 +187,11 @@ int FcgiServer::run() {
       // The reference eibread-cgi used getenv() which reads from the
       // global `environ` pointer.  We pass envp directly instead, which
       // is thread-safe and avoids the need to set `environ = request_.envp`.
-      const FcgiRequest req = read_request(request_.envp);
+      FcgiRequest req = read_request(request_.envp);
+      // Expose client-abort detection to long-poll handlers: the IPC
+      // connection is closed by the web server when the HTTP client goes away.
+      const int ipc_fd = request_.ipcFd;
+      req.is_client_gone = [ipc_fd]() { return is_fcgi_client_gone(ipc_fd); };
 
       // ---- Capacity limiting for long-poll reads only ----
       // Only /r can hold a worker for hundreds of seconds, so only /r takes a

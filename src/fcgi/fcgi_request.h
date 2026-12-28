@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -45,6 +46,14 @@ struct FcgiRequest {
   std::string script_name;      // SCRIPT_NAME
   std::string path_info;        // PATH_INFO
   std::string server_protocol;  // e.g. "HTTP/1.1"
+
+  /// @brief Optional check whether the client connection is already gone.
+  ///
+  /// Populated by FcgiServer in direct-socket mode (monitors the FCGI IPC
+  /// connection).  Long-poll handlers poll it so an aborted request releases
+  /// its worker promptly instead of blocking until the long-poll timeout.
+  /// Empty when the state is unknown (e.g. spawn-fcgi mode).
+  std::function<bool()> is_client_gone;
 
   /// @brief Extract the endpoint path from the URI, sans query string.
   ///

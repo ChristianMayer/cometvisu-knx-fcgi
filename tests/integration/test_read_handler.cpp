@@ -15,6 +15,8 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <thread>
 
 #include "handlers/read_handler.h"
@@ -1171,4 +1173,61 @@ TEST_F(ReadHandlerTest, HasNoKnxdBlockWhileKnxdIsAvailable) {
 
   EXPECT_EQ(r.http_status, 200);
   EXPECT_EQ(r.body.find("\"knxd\""), std::string::npos) << r.body;
+}
+
+// ================================================================
+// Client abort during long-poll
+//
+// A long-poll whose HTTP client disconnected must release the worker (and its
+// semaphore token) promptly instead of blocking until the long-poll timeout
+// (up to 300 s).  Otherwise a burst of aborted requests exhausts the worker
+// pool and every new read answers 503 {"error":"all workers busy"}.
+// ================================================================
+
+TEST_F(ReadHandlerTest, AbortedLongPollReturnsWithoutWaitingForTimeout) {
+  ReadHandler handler(cache_, knxd_, sessions_);
+
+  const auto start = std::chrono::steady_clock::now();
+  auto r = handler.handle("a=1/2/3&t=30", [] { return true; });
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  EXPECT_LT(elapsed_ms, 1000) << "aborted client must not hold the worker (" << elapsed_ms
+                              << " ms)";
+  EXPECT_EQ(r.http_status, 200);
+}
+
+TEST_F(ReadHandlerTest, AbortDuringLongPollIsDetectedPromptly) {
+  std::atomic<bool> gone{false};
+  std::thread aborter([&gone] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    gone.store(true);
+  });
+
+  ReadHandler handler(cache_, knxd_, sessions_);
+  const auto start = std::chrono::steady_clock::now();
+  auto r = handler.handle("a=1/2/3&t=30", [&gone] { return gone.load(); });
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  aborter.join();
+
+  EXPECT_LT(elapsed_ms, 2000) << "abort must be detected promptly (" << elapsed_ms << " ms)";
+  EXPECT_EQ(r.http_status, 200);
+}
+
+TEST_F(ReadHandlerTest, ClientStillConnectedWaitsForNewData) {
+  std::atomic<bool> gone{false};  // stays false: client never disconnects
+
+  ReadHandler handler(cache_, knxd_, sessions_);
+  const auto start = std::chrono::steady_clock::now();
+  auto r = handler.handle("a=1/2/3&t=1", [&gone] { return gone.load(); });
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  EXPECT_GE(elapsed_ms, 900) << "a connected client still gets the full poll";
+  EXPECT_NE(r.body.find("\"d\":{}"), std::string::npos);
 }

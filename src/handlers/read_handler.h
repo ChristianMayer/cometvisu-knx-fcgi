@@ -39,6 +39,7 @@
 #ifndef COMETVISU_KNXD_FCGI_READ_HANDLER_H_
 #define COMETVISU_KNXD_FCGI_READ_HANDLER_H_
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -90,10 +91,17 @@ public:
   ReadHandler(ReadHandler&&) = delete;
   ReadHandler& operator=(ReadHandler&&) = delete;
 
+  /// @brief Optional callback that reports whether the requesting client is
+  ///        gone.  Checked periodically during the long-poll wait so an aborted
+  ///        request releases its worker promptly.  Empty = unknown/never gone.
+  using ClientGoneCheck = std::function<bool()>;
+
   /// @brief Process a read request.
   /// @param query_string Raw QUERY_STRING from FCGI (e.g. "a=1/2/3&t=5&i=140").
+  /// @param is_client_gone Optional disconnect check (see FcgiRequest).
   /// @return ReadResult with HTTP status code and JSON body.
-  [[nodiscard]] ReadResult handle(std::string_view query_string);
+  [[nodiscard]] ReadResult handle(std::string_view query_string,
+                                  const ClientGoneCheck& is_client_gone = ClientGoneCheck{});
 
 private:
   SharedGroupCache& cache_;    // NOLINT — shared cache for group telegrams
