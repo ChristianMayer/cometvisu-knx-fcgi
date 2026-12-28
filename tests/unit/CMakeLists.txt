@@ -90,6 +90,12 @@ add_executable(test_fcgi_request
 target_link_libraries(test_fcgi_request PRIVATE cvknx_fcgi GTest::gtest GTest::gtest_main)
 add_test(NAME test_fcgi_request COMMAND test_fcgi_request)
 
+add_executable(test_client_connection
+    test_client_connection.cpp
+)
+target_link_libraries(test_client_connection PRIVATE cvknx_fcgi GTest::gtest GTest::gtest_main)
+add_test(NAME test_client_connection COMMAND test_client_connection)
+
 add_executable(test_fcgi_server_run
     test_fcgi_server_run.cpp
 )

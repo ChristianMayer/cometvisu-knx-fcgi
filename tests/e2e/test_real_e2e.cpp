@@ -85,7 +85,8 @@ protected:
                        .content = "",
                        .script_name = "",
                        .path_info = path,
-                       .server_protocol = ""};
+                       .server_protocol = "",
+                       .is_client_gone = {}};
   }
 
   std::string a(int sub) const {
