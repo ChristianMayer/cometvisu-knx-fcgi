@@ -163,7 +163,7 @@ ReadResult ReadHandler::handle(std::string_view query_string,
   // t<0: force initial read + no poll (spec: "nur aus dem Cache gelesen").
   if (t_provided && t_original == 0) {
     lastpos = 0;
-    timeout_sec = 1;  // short poll for immediate return after initial read
+    timeout_sec = 0;  // full read: snapshot now, bus answers arrive via long-poll
   } else if (t_provided && t_original < 0) {
     lastpos = 0;
     timeout_sec = 0;  // no poll — return immediately

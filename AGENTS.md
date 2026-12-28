@@ -219,7 +219,7 @@ actual file content (e.g., `#pragma once` or `#include`).
 1. **Fork-based worker pool**: The FCGI accept loop uses multiple forked
    worker processes, each running its own `FCGX_Accept_r()` loop on the
    shared listen socket. The OS serializes accept calls across processes.
-   This is critical because long-poll `/r` requests block for up to 300
+   This is critical because long-poll `/r` requests block for up to 25
    seconds — without multiple workers, one long-poll would block all other
    clients. Worker count is configurable via `FCGI_WORKERS` (default: 20).
    **The listen socket is mandatory** (`FCGI_SOCKET`, a Unix path or a TCP
@@ -427,12 +427,20 @@ actual file content (e.g., `#pragma once` or `#include`).
    starts — otherwise a telegram that arrives between the delta query and the
    block is invisible to the waiter.
 
-   **No request waits longer than 330 s** (`kMaxClientWaitSec`, a little above
-   the client's own 300 s long-poll re-create, so backend and client do not
-   fight over every reconnect).  `LONGPOLL_TIMEOUT_SEC` is capped at the same
-   value and a client supplied `t` is clamped by `clamp_client_wait()` — an
-   unbounded `t` would let one request pin a worker for years.  Sessions are
-   *not* affected: they live for `SESSION_TTL_SEC` (default 30 min).
+   **No request waits longer than 30 s** (`kMaxClientWaitSec`, kept below the
+   frontend's 60 s watchdog so idle polls return on their own).  The default is
+   `kDefaultLongPollTimeoutSec` = 25 s; `LONGPOLL_TIMEOUT_SEC` is capped at the
+   same hard limit and a client supplied `t` is clamped by
+   `clamp_client_wait()` — an unbounded `t` would let one request pin a worker
+   for years.  Sessions are *not* affected: they live for `SESSION_TTL_SEC`
+   (default 30 min).
+
+   **Only blocking long-polls take the capacity tokens.**  A `/r` with `t=0`
+   or `t<0` returns immediately, so it is served like `/w`/`/l` by the reserved
+   workers and never answers `503 {"error":"all workers busy"}`.  Without this
+   a burst of long-polls (also ones whose client aborted behind a proxy that
+   does not close the FastCGI connection) made the frontend's `t=0` recovery
+   read fail until a long-poll timed out.
 
    Only `/r` takes a load-shedding/concurrency token; `/w` and `/l` never do,
    because a spurious 503 on a write surfaces in CometVisu as a failed switch

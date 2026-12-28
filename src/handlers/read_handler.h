@@ -46,13 +46,20 @@
 
 namespace cvknx {
 
+/// Default duration of a long-poll (`t` absent), in seconds.
+///
+/// Kept well below the frontend's `maxConnectionAge` (60 s): a healthy idle
+/// long-poll returns on its own with the current index before the frontend
+/// aborts and re-creates it.  A shorter bound also limits how long a request
+/// can keep a worker when a proxy does not propagate a client abort.
+inline constexpr int kDefaultLongPollTimeoutSec = 25;
+
 /// Hard upper bound for a single request's wait, in seconds.
 ///
-/// The client re-creates a long-poll after 300 s; waiting a little longer
-/// (330 s) means the backend's answer wins the race instead of client and
-/// backend fighting over every reconnect.  A *session* is not affected by this
-/// limit — it lives for minutes (`SESSION_TTL_SEC`).
-inline constexpr int kMaxClientWaitSec = 330;
+/// The frontend aborts an idle long-poll after 60 s, so no request may wait
+/// longer than this limit (a client supplied `t` is clamped to it).  A *session*
+/// is not affected by this limit — it lives for minutes (`SESSION_TTL_SEC`).
+inline constexpr int kMaxClientWaitSec = 30;
 
 /// Clamp a client supplied wait to kMaxClientWaitSec.
 ///
@@ -96,7 +103,8 @@ public:
   ///        kMaxClientWaitSec so no request can wait longer.
   /// @param outage_key JSON key of the outage block (`"knxd"` or `"bus"`).
   ReadHandler(SharedGroupCache& cache, BusLink& knxd, SessionStore& sessions,
-              int longpoll_timeout_sec = 300, std::string outage_key = "knxd");
+              int longpoll_timeout_sec = kDefaultLongPollTimeoutSec,
+              std::string outage_key = "knxd");
 
   ~ReadHandler() = default;
 

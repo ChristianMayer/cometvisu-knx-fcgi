@@ -44,6 +44,7 @@
 #include <iostream>
 
 #include "../util/debug_log.h"
+#include "../util/query_string.h"
 #include "client_connection.h"
 
 namespace cvknx {
@@ -57,9 +58,8 @@ inline constexpr int kMaxContentLength = 64 * 1024;
 /// Covers the two unbounded waits of the FastCGI protocol: a client that never
 /// completes its request (slow/silent peer, a half-open connection) and an idle
 /// keep-alive connection between two requests.  The long-poll itself is bounded
-/// separately (`kMaxClientWaitSec` in read_handler.h, 330 s) and the client
-/// re-creates its request anyway, so 330 s is the natural deadline for the
-/// connection too.
+/// separately (`kMaxClientWaitSec` in read_handler.h) and the client re-creates
+/// its request anyway, so 330 s is the natural deadline for the connection too.
 inline constexpr int kDefaultConnectionTimeoutMs = 330 * 1000;
 
 /// Slice of the idle wait in the accept loop.
@@ -124,6 +124,28 @@ public:
 private:
   std::atomic<int>& active_;
 };
+
+/// A `/r` request blocks in a long-poll (and therefore needs a long-poll
+/// token) only when `t` is absent or positive.  `t=0` (full read) and `t<0`
+/// (cache only) finish immediately and must always be served by the workers
+/// reserved for short requests — even when every long-poll slot is occupied.
+/// An invalid `t` is handled with an immediate 400 as well.
+bool IsLongPollRequest(const FcgiRequest& req) {
+  if (req.path() != "/r") {
+    return false;
+  }
+  const QueryString params{req.query_string};
+  const auto t = params.get("t");
+  if (!t) {
+    return true;
+  }
+  int value = 0;
+  const auto [ptr, ec] = std::from_chars(t->data(), t->data() + t->size(), value);
+  if (ec != std::errc{} || ptr != t->data() + t->size()) {
+    return false;  // invalid t: the handler answers 400 without blocking
+  }
+  return value > 0;
+}
 
 }  // namespace
 
@@ -340,7 +362,7 @@ void FcgiServer::handle_request() {
   {
     SemToken concurrency_token;
     SemToken load_shed_token;
-    if (req.path() == "/r") {
+    if (IsLongPollRequest(req)) {
       if (concurrency_sem_ != nullptr) {
         if (::sem_trywait(concurrency_sem_) != 0) {
           // All workers busy — return 503 immediately

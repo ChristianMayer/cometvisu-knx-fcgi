@@ -763,6 +763,44 @@ TEST(FcgiServerRunTest, LongPollTokensAreReleasedBeforeTheResponseIsWritten) {
   EXPECT_NE(body.find("Status: 200"), std::string::npos) << body.substr(0, 200);
 }
 
+/// A full read (`t=0`) and a cache-only read (`t<0`) finish immediately and
+/// must never be rejected because every long-poll slot is occupied.  They are
+/// served by the workers reserved for short requests; otherwise a few
+/// aborted long-polls make the frontend's `t=0` recovery read answer 503.
+TEST(FcgiServerRunTest, ImmediateReadsBypassLongPollShedding) {
+  FcgiServer server;
+  server.set_handler(MakeHandler(Behaviour::Echo));
+
+  ServerProcess proc(server, true, true);
+  ASSERT_TRUE(proc.connected());
+  ASSERT_TRUE(proc.take_concurrency_token());
+  ASSERT_TRUE(proc.take_load_shed_token());
+
+  for (const char* query : {"a=1/2/3&t=0", "a=1/2/3&t=-1", "a=1/2/3&t=abc", "a=1/2/3&t=5x"}) {
+    const std::string body =
+        proc.Exchange({{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", query}});
+    EXPECT_NE(body.find("Status: 200"), std::string::npos) << query << ": " << body;
+  }
+  EXPECT_EQ(proc.concurrency_tokens(), 0) << "immediate reads must not take long-poll tokens";
+  EXPECT_EQ(proc.load_shed_tokens(), 0) << "immediate reads must not take long-poll tokens";
+}
+
+/// A positive `t` still blocks (age filter + poll), so it is a long-poll and
+/// must keep taking the tokens.
+TEST(FcgiServerRunTest, LongPollWithPositiveTStillTakesAToken) {
+  FcgiServer server;
+  server.set_handler(MakeHandler(Behaviour::Echo));
+
+  ServerProcess proc(server, true, true);
+  ASSERT_TRUE(proc.connected());
+  ASSERT_TRUE(proc.take_concurrency_token());
+
+  const std::string body = proc.Exchange(
+      {{"REQUEST_METHOD", "GET"}, {"REQUEST_URI", "/r"}, {"QUERY_STRING", "a=1/2/3&t=5"}});
+  EXPECT_NE(body.find("Status: 503"), std::string::npos) << body;
+  EXPECT_NE(body.find("all workers busy"), std::string::npos) << body;
+}
+
 TEST(FcgiServerRunTest, WriteAndLoginNeverTakeAToken) {
   FcgiServer server;
   server.set_handler(MakeHandler(Behaviour::Echo));
