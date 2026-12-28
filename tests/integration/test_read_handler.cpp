@@ -1332,9 +1332,28 @@ TEST(ClientWaitLimit, ClampsToTheHardLimit) {
   EXPECT_EQ(clamp_client_wait(-42), -42);
 }
 
-TEST(ClientWaitLimit, TheHardLimitIsJustAboveTheClientTimeout) {
-  EXPECT_GE(kMaxClientWaitSec, 300);
-  EXPECT_LE(kMaxClientWaitSec, 360);
+TEST(ClientWaitLimit, TheHardLimitStaysBelowTheFrontendWatchdog) {
+  // The frontend aborts a long-poll after maxConnectionAge = 60 s, so a
+  // healthy idle poll must return before that.
+  EXPECT_GE(kMaxClientWaitSec, 20);
+  EXPECT_LT(kMaxClientWaitSec, 60);
+  EXPECT_GE(kDefaultLongPollTimeoutSec, 15);
+  EXPECT_LT(kDefaultLongPollTimeoutSec, 60);
+}
+
+TEST_F(ReadHandlerTest, TZeroIsImmediateOnAColdCache) {
+  // t=0 means "return the current state" — it must not park the worker for a
+  // second waiting for bus answers; those arrive through the next long-poll.
+  ReadHandler handler(cache_, knxd_, sessions_);
+  const auto start = std::chrono::steady_clock::now();
+  auto r = handler.handle("s=0&a=1/2/3&t=0");
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  EXPECT_EQ(r.http_status, 200);
+  EXPECT_LT(elapsed_ms, 200) << "t=0 must answer immediately (" << elapsed_ms << " ms)";
+  EXPECT_NE(r.body.find("\"d\":{}"), std::string::npos) << r.body;
 }
 
 // ================================================================

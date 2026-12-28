@@ -17,6 +17,7 @@
 #include <fcgiapp.h>
 #include <gtest/gtest.h>
 #include <poll.h>
+#include <semaphore.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -1182,6 +1183,67 @@ TEST_F(ConcurrentClientsTest, AbortedLongPollReleasesWorkerForNextClient) {
 
   kill_workers(children);
   ::munmap(shared, sizeof(SharedState));
+}
+
+/// A `t=0`/`t<0` read must still be served while every long-poll slot of the
+/// pool is occupied.  Otherwise a handful of long-polls (for example ones whose
+/// clients went away behind a proxy that does not close the FastCGI connection)
+/// makes the frontend's `t=0` recovery read answer 503.
+TEST_F(ConcurrentClientsTest, ImmediateReadSucceedsWhileLongPollSlotsAreBusy) {
+  constexpr int kWorkers = 4;
+  constexpr int kLongPolls = 2;  // longpoll_capacity(4) = 4 - 2 reserved
+
+  SharedGroupCache cache;
+  ASSERT_TRUE(cache.create());
+  SharedTxQueue queue;
+  ASSERT_TRUE(queue.create());
+  SharedTxBusLink worker_link(queue, cache);
+  SessionStore sessions;
+  Router router(worker_link, cache, sessions, /*longpoll_timeout_sec=*/1, "", "bus");
+
+  FcgiServer server;
+  ASSERT_TRUE(server.listen(socket_path_));
+  server.set_handler(
+      [&router](const FcgiRequest& req) -> FcgiResponse { return router.route(req); });
+
+  auto* sems = static_cast<sem_t*>(::mmap(nullptr, 2 * sizeof(sem_t), PROT_READ | PROT_WRITE,
+                                          MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(sems, MAP_FAILED);
+  ASSERT_EQ(::sem_init(&sems[0], 1, kWorkers - 2), 0);
+  ASSERT_EQ(::sem_init(&sems[1], 1, kWorkers - 2), 0);
+  server.set_concurrency_semaphore(&sems[0]);
+  server.set_load_shed_semaphore(&sems[1]);
+
+  const auto workers = fork_workers(kWorkers, server);
+  ASSERT_EQ(workers.size(), static_cast<std::size_t>(kWorkers));
+
+  std::vector<std::thread> pollers;
+  for (int i = 0; i < kLongPolls; ++i) {
+    pollers.emplace_back([&, i] {
+      std::string body;
+      (void)fcgi_one_shot(socket_path_, "/r", "a=1/2/" + std::to_string(i),
+                          static_cast<std::uint16_t>(300 + i), body);
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));  // let them occupy slots
+
+  const auto start = std::chrono::steady_clock::now();
+  std::string body;
+  ASSERT_TRUE(fcgi_one_shot(socket_path_, "/r", "a=1/2/3&t=-1", 400, body));
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+  EXPECT_NE(body.find("Status: 200"), std::string::npos) << body;
+  EXPECT_EQ(body.find("all workers busy"), std::string::npos) << body;
+  EXPECT_LT(elapsed_ms, 1500) << "immediate read waited " << elapsed_ms << " ms";
+
+  for (auto& poller : pollers) {
+    poller.join();
+  }
+  kill_workers(workers);
+  ::sem_destroy(&sems[0]);
+  ::sem_destroy(&sems[1]);
+  ::munmap(sems, 2 * sizeof(sem_t));
 }
 
 }  // namespace
