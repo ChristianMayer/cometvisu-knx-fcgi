@@ -83,7 +83,7 @@ bool sockets_available() {
   if (s < 0) {
     return false;
   }
-  struct sockaddr_un addr {};
+  struct sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   size_t path_len = path.copy(addr.sun_path, sizeof(addr.sun_path) - 1);
   addr.sun_path[path_len] = '\0';
@@ -232,7 +232,7 @@ public:
 
     // Set a receive timeout to prevent test hangs in CI.
     // If the server doesn't respond within 5 seconds, read_response() fails.
-    struct timeval tv {};
+    struct timeval tv{};
     tv.tv_sec = 5;
     if (::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
       close(fd_);
@@ -240,7 +240,7 @@ public:
       return false;
     }
 
-    struct sockaddr_un addr {};
+    struct sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     size_t path_len = socket_path.copy(addr.sun_path, sizeof(addr.sun_path) - 1);
     addr.sun_path[path_len] = '\0';
@@ -1097,6 +1097,91 @@ TEST_F(ConcurrentClientsTest, AWriteWakesABlockedLongPollOfTheSameBackend) {
   stop = true;
   reader.join();
   kill_workers(workers);
+}
+
+// ============================================================================
+// Regression: an aborted long-poll must release its FCGI worker promptly.
+//
+// The handler simulates a long-poll by polling req.is_client_gone() (the real
+// ReadHandler polls the shared cache and checks the same callback).  Client A
+// disconnects mid-request; the worker must notice and return so that client B
+// (served by the same single worker) is answered immediately instead of being
+// blocked until the long-poll timeout.
+// ============================================================================
+TEST_F(ConcurrentClientsTest, AbortedLongPollReleasesWorkerForNextClient) {
+  auto* shared = static_cast<SharedState*>(::mmap(
+      nullptr, sizeof(SharedState), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(shared, MAP_FAILED);
+
+  // Writing the response to a socket the client already closed must not kill
+  // the worker with SIGPIPE (main.cpp ignores it in production).
+  (void)::signal(SIGPIPE, SIG_IGN);
+
+  FcgiServer server;
+  ASSERT_TRUE(server.listen(socket_path_));
+  ASSERT_TRUE(server.is_listening());
+
+  server.set_handler([shared](const FcgiRequest& req) -> FcgiResponse {
+    const bool is_long_poll = req.query_string.find("t=300") != std::string::npos;
+    bool aborted = false;
+    if (is_long_poll) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (std::chrono::steady_clock::now() < deadline) {
+        if (req.is_client_gone && req.is_client_gone()) {
+          aborted = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+    }
+    shared->response_count.store(aborted ? 1 : 2);
+    FcgiResponse resp;
+    resp.status_code = 200;
+    resp.body = "{\"status\":\"ok\"}";
+    return resp;
+  });
+
+  auto children = fork_workers(1, server);
+  ASSERT_FALSE(children.empty()) << "Failed to fork worker";
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  // Client A: start a long-poll, then abort by closing the connection.
+  {
+    FcgiTestClient a;
+    ASSERT_TRUE(a.connect(socket_path_));
+    ASSERT_TRUE(a.send_get_request(1, "a=KNX:1/2/3&t=300", "/r"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    a.disconnect();
+  }
+
+  // The worker must observe the abort well before the 10 s handler deadline.
+  bool observed = false;
+  const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < wait_deadline) {
+    if (shared->response_count.load() == 1) {
+      observed = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(observed) << "worker did not notice the client abort";
+
+  // Client B: a normal request must now be served by the freed worker quickly.
+  const auto start = std::chrono::steady_clock::now();
+  FcgiTestClient b;
+  ASSERT_TRUE(b.connect(socket_path_));
+  ASSERT_TRUE(b.send_get_request(2, "a=KNX:1/2/3&t=0", "/r"));
+  std::string response = b.read_response(2);
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+
+  EXPECT_FALSE(response.empty());
+  EXPECT_LT(elapsed_ms, 2000) << "next client waited " << elapsed_ms << " ms";
+  EXPECT_EQ(shared->response_count.load(), 2);
+
+  kill_workers(children);
+  ::munmap(shared, sizeof(SharedState));
 }
 
 }  // namespace

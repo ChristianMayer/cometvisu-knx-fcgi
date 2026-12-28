@@ -57,6 +57,10 @@ int clamp_client_wait(int requested_sec) {
   return requested_sec > kMaxClientWaitSec ? kMaxClientWaitSec : requested_sec;
 }
 
+/// Interval between client-abort checks while a long-poll waits on the
+/// shared condition variable.
+inline constexpr int kAbortCheckSliceMs = 200;
+
 ReadHandler::ReadHandler(SharedGroupCache& cache, BusLink& knxd, SessionStore& sessions,
                          int longpoll_timeout_sec, std::string outage_key)
     : cache_(cache),
@@ -82,7 +86,8 @@ std::optional<int> ReadHandler::parse_int_parameter(std::string_view text) {
   return val;
 }
 
-ReadResult ReadHandler::handle(std::string_view query_string) {
+ReadResult ReadHandler::handle(std::string_view query_string,
+                               const ClientGoneCheck& is_client_gone) {
   const QueryString params{query_string};
   ReadResult result;
 
@@ -260,7 +265,7 @@ ReadResult ReadHandler::handle(std::string_view query_string) {
   }
 
   // ---- Poll loop — query delta, then wait on the shared condition variable ----
-  auto tstart = std::chrono::steady_clock::now();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
   bool written = !already_written.empty();
 
   while (timeout_sec > 0) {
@@ -295,23 +300,31 @@ ReadResult ReadHandler::handle(std::string_view query_string) {
       break;
     }
 
-    const auto elapsed =
-        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - tstart)
-            .count();
-    int remaining = timeout_sec - static_cast<int>(elapsed);
-    if (remaining <= 0) {
+    // The HTTP client may have aborted the long-poll. Return promptly so this
+    // worker and its semaphore token are released instead of waiting for timeout.
+    if (is_client_gone && is_client_gone()) {
       break;
     }
 
-    // Block on the shared condition variable — zero CPU.
-    // Wakes immediately when the cache reader pushes new data.  The wait is
-    // bound to the position this handler has already reported: a telegram that
-    // arrives between the get_delta() above and this call has moved the
-    // position, so the wait returns at once instead of sleeping until the next
-    // telegram (which, on a quiet bus, can be hours away).
-    bool new_data = cache_.wait_for_new_data(lastpos, remaining * 1000);
-    if (!new_data) {
+    const auto now = std::chrono::steady_clock::now();
+    const int remaining_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    if (remaining_ms <= 0) {
       break;
+    }
+
+    // Slice the wait when abort detection is available so a disconnect is
+    // noticed promptly. Waiting remains interruptible by new bus data.
+    const int wait_ms = is_client_gone ? std::min(remaining_ms, kAbortCheckSliceMs) : remaining_ms;
+
+    // Wait against the last reported position so data pushed between get_delta()
+    // and this call wakes us immediately.
+    const bool new_data = cache_.wait_for_new_data(lastpos, wait_ms);
+    if (!new_data) {
+      if (!is_client_gone) {
+        break;
+      }
+      continue;  // Slice elapsed — re-check the abort callback and deadline.
     }
   }
 

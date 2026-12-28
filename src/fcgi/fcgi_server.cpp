@@ -44,6 +44,7 @@
 #include <iostream>
 
 #include "../util/debug_log.h"
+#include "client_connection.h"
 
 namespace cvknx {
 
@@ -221,7 +222,7 @@ int FcgiServer::run() {
   // worker would swallow SIGTERM and never stop, and would even survive the
   // death of its supervisor (PR_SET_PDEATHSIG).  Keep the disposition the
   // caller (main.cpp / the tests) installed.
-  struct sigaction caller_sigterm {};  // SIG_DFL when retrieval fails
+  struct sigaction caller_sigterm{};  // SIG_DFL when retrieval fails
   (void)::sigaction(SIGTERM, nullptr, &caller_sigterm);
   // GCOV_EXCL_START - FCGX_Init() only fails on internal resource
   // exhaustion; repeated calls return 0 as well (verified), so no test can
@@ -268,7 +269,7 @@ int FcgiServer::accept_connection() {
     if (shutdown_requested_.load(std::memory_order_relaxed)) {
       return -1;
     }
-    struct pollfd pfd {};
+    struct pollfd pfd{};
     pfd.fd = listen_fd_;
     pfd.events = POLLIN;
     if (::poll(&pfd, 1, kAcceptPollSliceMs) > 0) {
@@ -317,7 +318,9 @@ void FcgiServer::handle_request() {
   // Read the request parameters from the FCGI parameter array.  The
   // spawn-fcgi-era getenv() variant is gone: envp is passed explicitly,
   // which is thread-safe and avoids mutating the global `environ`.
-  const FcgiRequest req = read_request(request_.envp);
+  FcgiRequest req = read_request(request_.envp);
+  const int ipc_fd = request_.ipcFd;
+  req.is_client_gone = [ipc_fd]() { return is_fcgi_client_gone(ipc_fd); };
 
   // ---- Capacity limiting for long-poll reads only ----
   // Only /r can hold a worker for hundreds of seconds, so only /r takes a
@@ -376,7 +379,7 @@ void FcgiServer::handle_request() {
 }
 
 void FcgiServer::set_socket_timeout(int fd, int timeout_ms) {
-  struct timeval tv {};
+  struct timeval tv{};
   tv.tv_sec = timeout_ms / 1000;
   tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000) * 1000);
   // GCOV_EXCL_START - only fails on an invalid fd, which the caller owns
@@ -386,7 +389,7 @@ void FcgiServer::set_socket_timeout(int fd, int timeout_ms) {
 }
 
 bool FcgiServer::wait_for_request(int fd, int timeout_ms) {
-  struct pollfd pfd {};
+  struct pollfd pfd{};
   pfd.fd = fd;
   pfd.events = POLLIN;
   const int rc = ::poll(&pfd, 1, timeout_ms);
@@ -431,7 +434,7 @@ void FcgiServer::shutdown() {
     // GCOV_EXCL_START - on Linux getsockname() on a listening socket fails
     // with ENOTCONN once shutdown(SHUT_RDWR) ran, so the storm below never
     // executes here; it exists for platforms that keep the socket name.
-    struct sockaddr_un addr {};
+    struct sockaddr_un addr{};
     socklen_t addr_len = sizeof(addr);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     if (::getsockname(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), &addr_len) == 0) {

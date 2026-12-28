@@ -108,6 +108,7 @@ target_link_libraries(cvknx_cache_reader PUBLIC cvknx_bus cvknx_state cvknx_util
 add_library(cvknx_fcgi STATIC
     fcgi/fcgi_server.cpp
     fcgi/fcgi_request.cpp
+    fcgi/client_connection.cpp
 )
 
 target_include_directories(cvknx_fcgi PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
