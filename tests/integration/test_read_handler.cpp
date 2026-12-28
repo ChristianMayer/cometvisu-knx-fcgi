@@ -1332,13 +1332,11 @@ TEST(ClientWaitLimit, ClampsToTheHardLimit) {
   EXPECT_EQ(clamp_client_wait(-42), -42);
 }
 
-TEST(ClientWaitLimit, TheHardLimitStaysBelowTheFrontendWatchdog) {
-  // The frontend aborts a long-poll after maxConnectionAge = 60 s, so a
-  // healthy idle poll must return before that.
-  EXPECT_GE(kMaxClientWaitSec, 20);
-  EXPECT_LT(kMaxClientWaitSec, 60);
-  EXPECT_GE(kDefaultLongPollTimeoutSec, 15);
-  EXPECT_LT(kDefaultLongPollTimeoutSec, 60);
+TEST(ClientWaitLimit, TheHardLimitIsJustAboveTheClientTimeout) {
+  EXPECT_GE(kMaxClientWaitSec, 300);
+  EXPECT_LE(kMaxClientWaitSec, 360);
+  EXPECT_GE(kDefaultLongPollTimeoutSec, 300);
+  EXPECT_LE(kDefaultLongPollTimeoutSec, kMaxClientWaitSec);
 }
 
 TEST_F(ReadHandlerTest, TZeroIsImmediateOnAColdCache) {

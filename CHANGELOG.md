@@ -16,13 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (for example by long-polls whose clients aborted behind an Apache reverse
   proxy, which does not close the FastCGI connection when the browser goes
   away).  `t=0` also answers immediately instead of waiting up to a second for
-  bus answers — those arrive asynchronously through the next long-poll.
-- **The long-poll timeout is bounded below the frontend's 60 s watchdog.**
-  `LONGPOLL_TIMEOUT_SEC` defaults to 25 s and is capped at 30 s (a configured
-  300 is clamped), so an idle long-poll returns with the current index before
-  the frontend aborts it, and a request can never hold a worker for minutes
-  when a proxy hides a client abort.  Only requests that actually block
-  (absent `t` or `t>0`) take long-poll tokens.
+  bus answers — those arrive asynchronously through the next long-poll.  Only
+  requests that actually block (absent `t` or `t>0`) take long-poll tokens.
+  The long-poll timeout keeps its established default of 300 s (capped at
+  330 s): the client restarts the request after its own 60 s watchdog, and the
+  backend timeout is only a last resort.
 
 ## [2.0.0] — 2026-12-28
 

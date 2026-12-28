@@ -48,18 +48,19 @@ namespace cvknx {
 
 /// Default duration of a long-poll (`t` absent), in seconds.
 ///
-/// Kept well below the frontend's `maxConnectionAge` (60 s): a healthy idle
-/// long-poll returns on its own with the current index before the frontend
-/// aborts and re-creates it.  A shorter bound also limits how long a request
-/// can keep a worker when a proxy does not propagate a client abort.
-inline constexpr int kDefaultLongPollTimeoutSec = 25;
+/// The client re-creates a long-poll after 60 s (its watchdog); the backend's
+/// own timeout is only a last resort for unforeseen occasions and is therefore
+/// much longer than the client interval.  A shorter backend timeout would make
+/// the backend end healthy idle polls on a quiet bus.
+inline constexpr int kDefaultLongPollTimeoutSec = 300;
 
 /// Hard upper bound for a single request's wait, in seconds.
 ///
-/// The frontend aborts an idle long-poll after 60 s, so no request may wait
-/// longer than this limit (a client supplied `t` is clamped to it).  A *session*
-/// is not affected by this limit — it lives for minutes (`SESSION_TTL_SEC`).
-inline constexpr int kMaxClientWaitSec = 30;
+/// The client re-creates a long-poll after 60 s; waiting a little longer
+/// (330 s) means the backend's answer wins the race instead of client and
+/// backend fighting over every reconnect.  A *session* is not affected by this
+/// limit — it lives for minutes (`SESSION_TTL_SEC`).
+inline constexpr int kMaxClientWaitSec = 330;
 
 /// Clamp a client supplied wait to kMaxClientWaitSec.
 ///

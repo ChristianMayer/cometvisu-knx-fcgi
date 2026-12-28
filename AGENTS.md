@@ -427,9 +427,10 @@ actual file content (e.g., `#pragma once` or `#include`).
    starts — otherwise a telegram that arrives between the delta query and the
    block is invisible to the waiter.
 
-   **No request waits longer than 30 s** (`kMaxClientWaitSec`, kept below the
-   frontend's 60 s watchdog so idle polls return on their own).  The default is
-   `kDefaultLongPollTimeoutSec` = 25 s; `LONGPOLL_TIMEOUT_SEC` is capped at the
+   **No request waits longer than 330 s** (`kMaxClientWaitSec`, a little above
+   the client's own 60 s watchdog, so the client normally ends and re-creates
+   the request and the backend's timeout is only a last resort).  The default is
+   `kDefaultLongPollTimeoutSec` = 300 s; `LONGPOLL_TIMEOUT_SEC` is capped at the
    same hard limit and a client supplied `t` is clamped by
    `clamp_client_wait()` — an unbounded `t` would let one request pin a worker
    for years.  Sessions are *not* affected: they live for `SESSION_TTL_SEC`
